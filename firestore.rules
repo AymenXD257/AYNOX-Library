@@ -1,0 +1,387 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidDocId(docId) {
+      return docId is string && docId.size() >= 1 && docId.size() <= 160 && !docId.matches('.*\\.\\..*');
+    }
+
+    function isValidTimestamp(ts) {
+      return ts is timestamp && ts <= request.time;
+    }
+
+    function isOptionalString(data, key, maxLen) {
+      return !(key in data) || data[key] == null || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    function isValidUserProfile(data) {
+      return data.keys().hasAll([
+          'displayName',
+          'preferredLanguage',
+          'themeMode',
+          'dailyGoalMinutes',
+          'dailyGoalPages',
+          'monthlyGoalBooks',
+          'cloudSyncEnabled',
+          'updatedAtClient',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'displayName',
+          'preferredLanguage',
+          'themeMode',
+          'dailyGoalMinutes',
+          'dailyGoalPages',
+          'monthlyGoalBooks',
+          'cloudSyncEnabled',
+          'updatedAtClient',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && data.preferredLanguage is string && data.preferredLanguage.size() >= 1 && data.preferredLanguage.size() <= 12
+        && data.themeMode is string && data.themeMode.size() >= 1 && data.themeMode.size() <= 24
+        && data.dailyGoalMinutes is int && data.dailyGoalMinutes >= 1 && data.dailyGoalMinutes <= 600
+        && data.dailyGoalPages is int && data.dailyGoalPages >= 1 && data.dailyGoalPages <= 500
+        && data.monthlyGoalBooks is int && data.monthlyGoalBooks >= 1 && data.monthlyGoalBooks <= 100
+        && data.cloudSyncEnabled is bool
+        && data.updatedAtClient is int && data.updatedAtClient >= 0
+        && isValidTimestamp(data.createdAt)
+        && isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidLibraryBook(data) {
+      return data.keys().hasAll([
+          'bookId',
+          'title',
+          'authors',
+          'language',
+          'providerId',
+          'providerName',
+          'tier',
+          'format',
+          'isFavorite',
+          'inQueue',
+          'readingStatus',
+          'currentChapterIndex',
+          'currentScrollOffset',
+          'currentPdfPage',
+          'totalChaptersOrPages',
+          'progressPercent',
+          'isRtl',
+          'bookJson',
+          'version',
+          'updatedAtClient',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'bookId',
+          'title',
+          'authors',
+          'language',
+          'providerId',
+          'providerName',
+          'tier',
+          'format',
+          'coverUrl',
+          'isFavorite',
+          'inQueue',
+          'readingStatus',
+          'currentChapterIndex',
+          'currentScrollOffset',
+          'currentPdfPage',
+          'totalChaptersOrPages',
+          'progressPercent',
+          'isRtl',
+          'bookJson',
+          'version',
+          'updatedAtClient',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.bookId is string && data.bookId.size() >= 1 && data.bookId.size() <= 160
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 400
+        && data.authors is string && data.authors.size() <= 400
+        && data.language is string && data.language.size() <= 32
+        && data.providerId is string && data.providerId.size() >= 1 && data.providerId.size() <= 80
+        && data.providerName is string && data.providerName.size() >= 1 && data.providerName.size() <= 120
+        && data.tier in ['FREE', 'PREMIUM']
+        && data.format is string && data.format.size() >= 1 && data.format.size() <= 24
+        && isOptionalString(data, 'coverUrl', 1024)
+        && data.isFavorite is bool
+        && data.inQueue is bool
+        && data.readingStatus is string && data.readingStatus.size() >= 1 && data.readingStatus.size() <= 40
+        && data.currentChapterIndex is int && data.currentChapterIndex >= 0
+        && data.currentScrollOffset is int && data.currentScrollOffset >= 0
+        && data.currentPdfPage is int && data.currentPdfPage >= 0
+        && data.totalChaptersOrPages is int && data.totalChaptersOrPages >= 1
+        && (data.progressPercent is float || data.progressPercent is int) && data.progressPercent >= 0.0 && data.progressPercent <= 1.0
+        && data.isRtl is bool
+        && data.bookJson is string && data.bookJson.size() <= 32000
+        && data.version is int && data.version >= 1
+        && data.updatedAtClient is int && data.updatedAtClient >= 0
+        && isValidTimestamp(data.createdAt)
+        && isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidCollection(data) {
+      return data.keys().hasAll(['name', 'bookIds', 'updatedAtClient', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['name', 'bookIds', 'updatedAtClient', 'createdAt', 'updatedAt'])
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && data.bookIds is list && data.bookIds.size() <= 300
+        && data.updatedAtClient is int && data.updatedAtClient >= 0
+        && isValidTimestamp(data.createdAt)
+        && isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidBookmark(data) {
+      return data.keys().hasAll([
+          'bookId',
+          'chapterIndex',
+          'chapterTitle',
+          'scrollOffset',
+          'pdfPage',
+          'snippet',
+          'updatedAtClient',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'bookId',
+          'chapterIndex',
+          'chapterTitle',
+          'scrollOffset',
+          'pdfPage',
+          'snippet',
+          'updatedAtClient',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.bookId is string && data.bookId.size() >= 1 && data.bookId.size() <= 160
+        && data.chapterIndex is int && data.chapterIndex >= 0
+        && data.chapterTitle is string && data.chapterTitle.size() <= 240
+        && data.scrollOffset is int && data.scrollOffset >= 0
+        && data.pdfPage is int && data.pdfPage >= 0
+        && data.snippet is string && data.snippet.size() <= 1000
+        && data.updatedAtClient is int && data.updatedAtClient >= 0
+        && isValidTimestamp(data.createdAt)
+        && isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidHighlight(data) {
+      return data.keys().hasAll([
+          'bookId',
+          'chapterIndex',
+          'paragraphIndex',
+          'pdfPage',
+          'selectedText',
+          'colorKey',
+          'note',
+          'updatedAtClient',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'bookId',
+          'chapterIndex',
+          'paragraphIndex',
+          'pdfPage',
+          'selectedText',
+          'colorKey',
+          'note',
+          'updatedAtClient',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.bookId is string && data.bookId.size() >= 1 && data.bookId.size() <= 160
+        && data.chapterIndex is int && data.chapterIndex >= 0
+        && data.paragraphIndex is int && data.paragraphIndex >= 0
+        && data.pdfPage is int && data.pdfPage >= 0
+        && data.selectedText is string && data.selectedText.size() >= 1 && data.selectedText.size() <= 2000
+        && data.colorKey is string && data.colorKey.size() >= 1 && data.colorKey.size() <= 32
+        && data.note is string && data.note.size() <= 2000
+        && data.updatedAtClient is int && data.updatedAtClient >= 0
+        && isValidTimestamp(data.createdAt)
+        && isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidStudyMaterial(data) {
+      return data.keys().hasAll([
+          'bookId',
+          'bookTitle',
+          'materialType',
+          'level',
+          'payloadJson',
+          'updatedAtClient',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'bookId',
+          'bookTitle',
+          'materialType',
+          'level',
+          'payloadJson',
+          'updatedAtClient',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.bookId is string && data.bookId.size() >= 1 && data.bookId.size() <= 160
+        && data.bookTitle is string && data.bookTitle.size() >= 1 && data.bookTitle.size() <= 400
+        && data.materialType in ['SUMMARY', 'QUIZ', 'FLASHCARD_SET']
+        && data.level is string && data.level.size() <= 48
+        && data.payloadJson is string && data.payloadJson.size() >= 1 && data.payloadJson.size() <= 64000
+        && data.updatedAtClient is int && data.updatedAtClient >= 0
+        && isValidTimestamp(data.createdAt)
+        && isValidTimestamp(data.updatedAt);
+    }
+
+    match /users/{userId}/profile/{docId} {
+      allow get, list: if isOwner(userId);
+      allow create: if isOwner(userId) && isValidDocId(docId) && isValidUserProfile(incoming());
+      allow update: if isOwner(userId)
+        && isValidUserProfile(incoming())
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'displayName',
+          'preferredLanguage',
+          'themeMode',
+          'dailyGoalMinutes',
+          'dailyGoalPages',
+          'monthlyGoalBooks',
+          'cloudSyncEnabled',
+          'updatedAtClient',
+          'updatedAt'
+        ]);
+      allow delete: if isOwner(userId);
+    }
+
+    match /users/{userId}/library/{bookId} {
+      allow get, list: if isOwner(userId);
+      allow create: if isOwner(userId) && isValidDocId(bookId) && isValidLibraryBook(incoming());
+      allow update: if isOwner(userId)
+        && isValidLibraryBook(incoming())
+        && incoming().createdAt == existing().createdAt
+        && incoming().bookId == existing().bookId
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'title',
+          'authors',
+          'language',
+          'providerId',
+          'providerName',
+          'tier',
+          'format',
+          'coverUrl',
+          'isFavorite',
+          'inQueue',
+          'readingStatus',
+          'currentChapterIndex',
+          'currentScrollOffset',
+          'currentPdfPage',
+          'totalChaptersOrPages',
+          'progressPercent',
+          'isRtl',
+          'bookJson',
+          'version',
+          'updatedAtClient',
+          'updatedAt'
+        ]);
+      allow delete: if isOwner(userId);
+    }
+
+    match /users/{userId}/collections/{collectionId} {
+      allow get, list: if isOwner(userId);
+      allow create: if isOwner(userId) && isValidDocId(collectionId) && isValidCollection(incoming());
+      allow update: if isOwner(userId)
+        && isValidCollection(incoming())
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'name',
+          'bookIds',
+          'updatedAtClient',
+          'updatedAt'
+        ]);
+      allow delete: if isOwner(userId);
+    }
+
+    match /users/{userId}/bookmarks/{bookmarkId} {
+      allow get, list: if isOwner(userId);
+      allow create: if isOwner(userId) && isValidDocId(bookmarkId) && isValidBookmark(incoming());
+      allow update: if isOwner(userId)
+        && isValidBookmark(incoming())
+        && incoming().createdAt == existing().createdAt
+        && incoming().bookId == existing().bookId
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'chapterIndex',
+          'chapterTitle',
+          'scrollOffset',
+          'pdfPage',
+          'snippet',
+          'updatedAtClient',
+          'updatedAt'
+        ]);
+      allow delete: if isOwner(userId);
+    }
+
+    match /users/{userId}/highlights/{highlightId} {
+      allow get, list: if isOwner(userId);
+      allow create: if isOwner(userId) && isValidDocId(highlightId) && isValidHighlight(incoming());
+      allow update: if isOwner(userId)
+        && isValidHighlight(incoming())
+        && incoming().createdAt == existing().createdAt
+        && incoming().bookId == existing().bookId
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'chapterIndex',
+          'paragraphIndex',
+          'pdfPage',
+          'selectedText',
+          'colorKey',
+          'note',
+          'updatedAtClient',
+          'updatedAt'
+        ]);
+      allow delete: if isOwner(userId);
+    }
+
+    match /users/{userId}/study_materials/{materialId} {
+      allow get, list: if isOwner(userId);
+      allow create: if isOwner(userId) && isValidDocId(materialId) && isValidStudyMaterial(incoming());
+      allow update: if isOwner(userId)
+        && isValidStudyMaterial(incoming())
+        && incoming().createdAt == existing().createdAt
+        && incoming().bookId == existing().bookId
+        && incoming().materialType == existing().materialType
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'bookTitle',
+          'level',
+          'payloadJson',
+          'updatedAtClient',
+          'updatedAt'
+        ]);
+      allow delete: if isOwner(userId);
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

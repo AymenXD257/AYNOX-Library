@@ -1,191 +1,76 @@
-# AYNOX Library 📚
+# AYNOX-Library
 
-[![Flutter](https://img.shields.io/badge/Flutter-3.x-02569B?logo=flutter)](https://flutter.dev)
-[![Dart](https://img.shields.io/badge/Dart-3.7-0175C2?logo=dart)](https://dart.dev)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Platform](https://img.shields.io/badge/Platform-Android-3DDC84?logo=android)](https://android.com)
+AYNOX Library is a native Android application (Kotlin + Jetpack Compose + Material 3) for structured, category-based multilingual book discovery across **100 unique verified online sources** organized into **12 Library Categories**, resilient offline EPUB/PDF/HTML/TXT reading with Arabic RTL support and interactive page curl, custom bookshelves, full UI personalization, and offline-first storage.
 
-**AYNOX Library** is a professional, multilingual digital and physical book platform for discovering, reading, downloading, and managing books from legitimate, verified open libraries worldwide, with realistic paper-like offline reading.
+> **Runtime Note:** This repository is a native Android (Kotlin + Jetpack Compose) project (`com.aistudio.aynoxlibrary.m7k2px`). Build and test verification run via `gradle` (`:app:testDebugUnitTest`, `:app:assembleDebug`).
 
-Designed and engineered by **Aymen (AYNOX)** — Computer Science @ USTO, Algeria.
+## Implemented Features
 
----
+- **100 Verified Online Sources Organized Across 12 Library Categories**
+  - **12 Library Categories (`LibraryCategory`)**:
+    1. Mathematics & Statistics (`math_stats`)
+    2. CS & Programming (`cs_programming`)
+    3. Science & Engineering (`science_engineering`)
+    4. Academic Research & Theses (`academic_research`)
+    5. Open Textbooks & Education (`open_textbooks`)
+    6. Arabic Libraries (`arabic_libraries`)
+    7. French Libraries (`french_libraries`)
+    8. English Libraries (`english_libraries`)
+    9. History & Humanities (`history_humanities`)
+    10. Literature & Public Domain (`literature_public_domain`)
+    11. Islamic Studies & Heritage (`islamic_heritage`)
+    12. General & Multidisciplinary (`general_multidisciplinary`)
+  - **Modular Source Adapters (`data/provider/`)**: Combines core libraries (`Gutendex`, `Open Library`, `Internet Archive`, `OpenAlex`, `Google Books`, `Apple Books`, `OPDS`), **20 GitHub/Exo7/OpenITI catalogs**, **9 HAL & ISIDORE endpoints**, **2 public OPDS catalogs** (`Unglue.it`, `Kiwix`), **14 Wikimedia multilingual catalogs**, **15 OAI-PMH 2.0 archives** (including Numdam `www.numdam.org/oai`, CERN CDS, MIT DSpace, Harvard DASH, UC eScholarship, Cambridge Apollo, Oxford ORA, SciELO, OAPEN, DOAB, Persée, Érudit, OpenEdition, PhilArchive, UN Digital Library), and **33 REST catalogs** (including Library of Congress, Chronicling America, Theses.fr, DBLP, Semantic Scholar, OpenAIRE, DataCite, OSF Preprints, Figshare, LibriVox, Sefaria, BCcampus, IslamHouse, Tanzil Quran, HathiTrust, OpenStax, arXiv, Zenodo, NASA NTRS, AlQuran Cloud, Open Hadith Library).
+  - Full audit of all **100 active sources** (`86` fully functional + `13` search-only metadata + `1` configurable restricted connector) and **11 excluded sources** is documented in [`SOURCE_STATUS.md`](SOURCE_STATUS.md).
+  - **Category-First Anti-Freeze Architecture**:
+    - `0` network calls on cold startup or when browsing the 12-Category Explore Hub.
+    - Smart router selects **5–8 relevant enabled sources** per search weighted by active category, access type, functionality status, query language (`ar`/`fr`/`en`), and format (`PDF`/`EPUB`); opt-in **Search All Libraries** streams all matching enabled sources via `Semaphore(5)` and `4.5s` timeouts.
+    - Categorized **Manage Sources** dialog with 12 collapsible categories, category-level switches, and one-tap presets (`Mathematics`, `Programming`, `Arabic`, `French`, `English`, `Academic`).
+- **5-Destination Persistent Navigation (`NavigationBar` / `NavigationRail`)**
+  - **Home**: Personalized greeting, live Online/Offline banner, **Reading Now** multi-book resume cards (`Page X / Y` or `Ch X / Y` + `%` + non-destructive Remove from Reading Now), metadata-driven Recommendations, Recently Added, Custom Shelves overview, and Categories.
+  - **Explore (Discover)**: Category Hub with Featured Libraries Strip & 12 Library Category cards, in-category detail header with `"Explore Top Books"`, access-type filters (`Public Domain`, `Open Access`, `Free`), included-source chips, `All` / `Free` / `Premium` modes, progressive streaming, and card-level **Continue Reading**, **Read Now**, and **Download & Read** actions.
+  - **My Library**: Dedicated **`Reading Now`** tab alongside `All`, `Favorites`, `Downloaded`, `Imported`, `History`, `Queue`, and **`Collections`**; custom bookshelves with colors, presets/custom covers, and drag-and-drop reordering; Android SAF import/export and duplicate file/URL checks.
+  - **Downloads**: Transfer queue with progress, Cancel, Retry, HTTP `Range` (`206 Partial Content`) Pause/Resume, and normalized `sourceUrl` + SHA-256 duplicate download prevention.
+  - **Profile / Settings**: `System`/`Light`/`Dark` mode, accent themes, gallery/preset app wallpapers, custom Arabic & Latin fonts (`Cairo`, `Amiri`, `Playfair`, etc.), reactive **Arabic (`العربية` + RTL)**, **English**, and **French (`Français`)** localization, Manage Sources, Offline Translation packs (`ML Kit`, strictly user-initiated), Storage & Cache management, and JSON Annotation Export via SAF.
+- **Professional Offline Reader**
+  - **EPUB 2/3, PDF (`PdfRenderer`), HTML, and TXT** with finger-driven **interactive page curl** + natural fold shadows, RTL Arabic & LTR English/French tap/drag zones, bounded 2-bitmap PDF rendering cache, exact anchor restoration across rotation/font resize, bookmarks, 5-color highlights + notes, in-book search, and user-approved offline translation overlay (`ML Kit`).
+- **Resilient Book Downloads & Multilingual Localization**
+  - Direct file resolution for `Open Library` / `Internet Archive` (`/metadata/{id}/files` filename & path-segment resolution instead of brittle `{id}.pdf` guesses) and URL-encoded `GitHubCatalogProvider` paths.
+  - Strict content inspection rejecting HTML/XHTML/JSON masquerades on PDF/EPUB URLs, BOM-tolerant `%PDF-` signature validation, HTTP redirect/`Accept` header support, `.part` cleanup, and `"Open Official Source"` fallback links on download failures.
+  - Corrected `"Online"` (`"عبر الإنترنت"` in Arabic, `"En ligne"` in French) localization across all discovery, navigation, printing, and monetization controls.
+- **Native Android Printing & Printable PDF Export (`BookPrintManager`)**
+  - **PDF Books (`PdfStreamingPrintAdapter`)**: Direct Android `PrintManager` streaming via `PrintDocumentAdapter` with low-memory per-page `PdfRenderer` monochrome support and `PageRange` filtering.
+  - **EPUB / HTML / TXT Books**: Multi-page printable PDF generation (`StaticLayout` + bundled TTF fonts `Cairo`, `Amiri`, `Noto Naskh Arabic`, `Playfair Display`, `Plus Jakarta Sans` + Android `PdfDocument` with `PDFBox` vector fallback), honoring RTL Arabic direction, user font size, line height, margins, justification, running chapter headers, page footers, and job cancellation.
+  - Accessible directly from both `ReaderScreen` and `LibraryScreen` with Android SAF `"Save / Export Printable PDF"` fallback (`CreateDocument("application/pdf")`) when system print services are unavailable.
+  - **DRM & Copyright Enforcement**: Books flagged `isDrmProtected` strictly block printing and printable PDF export (`PrintLaunchResult.DrmBlocked` / `SecurityException`).
+- **Database & APK Optimization**
+  - Room `AppDatabase` **v9** with non-destructive `MIGRATION_1_2` through `MIGRATION_8_9`, targeted query indices, and bounded cache pruning (`search_cache <= 60`, `cached_books <= 250`).
 
-## 🌟 Key Features
+## Architecture
 
-### 1. Legitimate Multi-Provider Book Discovery
-- **Unified Search:** Concurrently queries multiple legal open libraries using `Future.wait` with independent timeouts and deduplication.
-- **Project Gutenberg / Gutendex:** Access to over 70,000 public domain classics.
-- **Internet Archive:** Millions of scanned historical texts with original scanned PDF views.
-- **Open Library:** Extensive bibliographic catalog with physical book records and digital full-text access.
-- **Standard Ebooks:** High-typography, beautifully formatted public-domain EPUB editions.
-- **Arabic Heritage Collections:** Legitimate public domain Arabic masterpieces with verified downloads.
-- **Directory of Open Access Books (DOAB):** Peer-reviewed open-access academic monographs and research papers.
-- **Physical Book Discovery:** Search printed books by title, author, and ISBN; manage your home bookshelf and purchase wishlist.
+- `core/i18n/`: `AppLanguage`, `AynoxStrings` (`EnglishStrings`, `ArabicStrings`, `FrenchStrings`), `LocalAynoxStrings`
+- `core/model/`: `BookItem`, `LibraryCategory` (12 categories), `SourceAccessType`, `SourceFunctionalityStatus`, `SearchQuery`, `FormatFilter`, `AvailabilityFilter`, `YearFilter`, `BookCategories`, `ProviderStatus`, `ProviderDescriptor`
+- `core/network/`: `NetworkModule`, `RetryBackoffInterceptor`, `NetworkErrorMapper`, `NetworkConnectivityObserver`
+- `data/provider/`: `BookProvider`, `VerifiedSourceRegistry` (100 sources + category-aware router), `ArchiveMetadataResolver`, `ExpandedSourceCatalog`, `AcademicAndDigitalRestProviders`, plus `GitHubCatalogProvider`, `HalArchiveProvider`, `OaiPmhProvider`, `OpdsPublicProvider`, `MediaWikiBookProvider`, `RestCatalogProviders`, `GutendexProvider`, `OpenLibraryProvider`, `InternetArchiveProvider`, `OpenAlexBooksProvider`, `GoogleBooksProvider`, `AppleBooksProvider`, `OpdsPremiumProvider`
+- `data/local/`: Room `AppDatabase` (v9 + `MIGRATION_1_2`..`MIGRATION_8_9`), `LibraryDao`, entities, and DataStore `PreferencesStore`
+- `data/repository/`: `BookSearchRepository`, `DownloadRepository`, `ReaderRepository`, `LibraryCollectionsRepository`, `FirestoreSyncRepository`, `ReadingStatsRepository`
+- `reader/`: `EpubParser`, `PdfReaderEngine`, `PlainTextParser`, `PageCurlPhysics`, `BookPaginationHelper`, `BookPrintManager`, `MlKitTranslationManager`
+- `ui/`: Material 3 screens (`HomeScreen`, `DiscoverScreen`, `LibraryScreen`, `DownloadsScreen`, `SettingsScreen`, `BookDetailScreen`, `ReaderScreen`, `FilterScreen`, `StatisticsScreen`), `CategoryExploreComponents`, `ManageSourcesDialog`, & ViewModels
 
-### 2. Realistic Paper-like Reading Engine
-- **3 Selectable Page-Turn Modes:**
-  - 📖 **Page Curl:** Interactive realistic 3D page curl simulation.
-  - ↔️ **Slide:** Horizontal page-by-page transition.
-  - ↕️ **Scroll:** Traditional continuous reading with running headers and page markers.
-- **4 Paper Textures / Backgrounds:**
-  - *Midnight Dark* (for night reading)
-  - *Pristine White* (high contrast daylight)
-  - *Sepia Warm* (warm paper tone)
-  - *Classic Book Paper* (parchment feel)
-- **Scanned PDF Viewer:** High-fidelity original scanned pages, zoom & pan, thumbnail navigation, go-to-page, and persistent reading position.
-- **EPUB Engine:** Structured rendering preserving chapter headings, paragraphs, blockquotes, and embedded illustrations from the EPUB package.
-- **Paginated TXT Viewer:** Clean text layout with balanced margins, headers, footers, and scalable character density based on font size.
-- **Full RTL & Arabic Typography:** Natural Arabic reading direction, balanced line heights, and bookmark support.
+## Build & Test Instructions
 
-### 3. Bulletproof Download Manager
-- **Integrity Verification:** Uses `.part` temporary files and atomic renaming.
-- **Magic Byte Validation:** Validates `%PDF-` for PDFs, EPUB ZIP structures, and verifies TXT encoding to prevent HTML error pages from being treated as books.
-- **Automatic Fallback:** If preferred format fails, automatically attempts valid alternative formats (EPUB → PDF → TXT).
-- **Exponential Backoff:** Up to 3 retries with delay backoff and cancel support.
-- **Safe Cache Management:** "Clear Cache" only removes temporary files without touching saved or imported books.
-
-### 4. Multilingual & RTL/LTR Support
-- **Complete 3-Language Support:** Arabic (العربية), English, and French (Français).
-- Dynamic RTL/LTR layout switching across all screens, dialogs, directional icons, and drawers.
-- Zero hardcoded English strings.
-
----
-
-## 🚀 Setup & Build Instructions
-
-### Prerequisites
-- **Flutter SDK:** 3.7.0 or higher
-- **Dart SDK:** ^3.7.0
-- **Android SDK:** API 21+ (compileSdk: 35)
-- **Java Development Kit:** JDK 17
-
-### Installation
 ```bash
-# Clone the repository
-git clone https://github.com/aynox/aynox-library.git
-cd aynox-library
+# Run all unit & Robolectric tests (with Firebase Auth & Firestore emulators for sync rule tests)
+firebase emulators:exec --only auth,firestore "gradle :app:testDebugUnitTest"
 
-# Fetch dependencies
-flutter pub get
+# Run offline/unit & Robolectric tests
+gradle :app:testDebugUnitTest --tests "com.example.*"
 
-# Run static analysis
-flutter analyze
-
-# Run automated tests
-flutter test
-
-# Launch on connected Android device or emulator
-flutter run
+# Build Debug APK
+gradle :app:assembleDebug
 ```
 
----
+## APK Location
 
-## 🔑 Production Release Signing
-
-To build a release-signed APK:
-
-1. Generate a keystore if you do not already have one:
-```bash
-keytool -genkey -v -keystore android/upload-keystore.jks -keyalg RSA -keysize 2048 -validity 10000 -alias aynox-upload
-```
-
-2. Copy `android/key.properties.example` to `android/key.properties`:
-```properties
-storePassword=YOUR_KEYSTORE_PASSWORD
-keyPassword=YOUR_KEY_PASSWORD
-keyAlias=aynox-upload
-storeFile=upload-keystore.jks
-```
-
-3. Build the release APK:
-```bash
-flutter build apk --release
-```
-The output APK will be placed in `build/app/outputs/flutter-apk/app-release.apk`.
-
-> **Note:** If `android/key.properties` is absent, the Gradle build will automatically fallback to the debug keystore for local development, preventing build crashes while ensuring production passwords are never committed.
-
----
-
-## 📁 Architecture Overview
-
-```text
-lib/
-  core/
-    constants/        # App constants, category mappings, storage keys
-    localization/     # Multilingual translations (Arabic RTL, English, French)
-    theme/            # Light & Dark color schemes and theme tokens
-  models/
-    book.dart         # Digital & physical book domain model
-    bookmark.dart     # Page bookmarks and reading snippets
-    collection.dart   # User-created custom shelves
-  providers/
-    discovery_provider.dart  # Multi-source search, pagination, format filters
-    download_provider.dart   # Resilient download tasks, fallback, cancellation
-    library_provider.dart    # Local library, collections, wishlist, physical shelf
-    settings_provider.dart   # Persisted themes, paper styles, page turn modes
-  services/
-    sources/          # Scalable BookSource abstraction
-      book_source.dart
-      source_aggregator.dart
-      gutendex_source.dart
-      open_library_source.dart
-      internet_archive_source.dart
-      standard_ebooks_source.dart
-      arabic_heritage_source.dart
-      doab_source.dart
-    storage/          # Atomic .part download handling and local database
-      file_storage_service.dart
-      local_library_service.dart
-    reader/           # Pure Dart EPUB parser & block extractor
-      epub_parser.dart
-  features/
-    home/             # Brand dashboard, continue reading, discovery preview
-    discover/         # Unified search, library counts, pagination, format chips
-    details/          # Digital downloads & physical book discovery actions
-    library/          # Custom collections, imported books, wishlist, ownership
-    downloads/        # Active tasks, progress, storage usage
-    reader/           # Scanned PDF, paginated EPUB/TXT with Page Curl & Slide
-    settings/         # Theme, RTL, diagnostics, paper style, backups
-```
-
----
-
-## ⚖️ Legal & Copyright Compliance
-
-AYNOX Library strictly adheres to copyright and digital intellectual property laws:
-- **No Piracy Services:** Does not interface with pirate databases (LibGen, Z-Library).
-- **Public Domain & Open Access Only:** Downloads are restricted to legally open, public domain, or Creative Commons licensed books.
-- **Respect for Digital Lending:** Books subject to controlled digital lending (Open Library / IA Lending) are presented for physical or catalog discovery without DRM circumvention.
-
----
-
-## 🤝 Adding a New Book Source
-
-To add a new verified legal library:
-1. Implement the `BookSource` interface in `lib/services/sources/`:
-```dart
-class MyNewSource implements BookSource {
-  @override String get id => 'my_source';
-  @override String get name => 'My Source Name';
-  @override bool get supportsPhysical => false;
-  @override bool get supportsArabic => false;
-
-  @override
-  Future<List<Book>> search(String query, {String? language, String? category, int page = 1}) async { ... }
-
-  @override
-  Future<List<Book>> browse({String? category, String? language, int page = 1}) async { ... }
-
-  @override
-  Future<Map<String, String>> resolveDownloadUrls(Book book) async { ... }
-}
-```
-2. Register the source instance in `SourceAggregator` constructor. It will automatically participate in concurrent searches, error isolation, pagination, and provider diagnostics!
-
----
-
-## 📄 License
-
-This project is licensed under the MIT License — see the [LICENSE](LICENSE) file for details.
+- Debug APK: `app/build/outputs/apk/debug/app-debug.apk`
+- Release APK: `app/build/outputs/apk/release/app-release.apk` (when upload keystore env vars are configured)

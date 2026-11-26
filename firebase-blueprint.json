@@ -1,0 +1,207 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "User reading goals, language, theme, and cloud sync settings.",
+      "type": "object",
+      "properties": {
+        "displayName": { "type": "string", "description": "Display name for profile header." },
+        "preferredLanguage": { "type": "string", "description": "App language code (en, ar, fr)." },
+        "themeMode": { "type": "string", "description": "Appearance mode (SYSTEM, LIGHT, DARK)." },
+        "dailyGoalMinutes": { "type": "integer", "description": "Daily reading goal in minutes." },
+        "dailyGoalPages": { "type": "integer", "description": "Daily reading goal in pages." },
+        "monthlyGoalBooks": { "type": "integer", "description": "Monthly completed books goal." },
+        "cloudSyncEnabled": { "type": "boolean", "description": "Whether Cloud Sync is active." },
+        "updatedAtClient": { "type": "integer", "description": "Client epoch ms for conflict resolution." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Must submit FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Must submit FieldValue.serverTimestamp()." }
+      },
+      "required": [
+        "displayName",
+        "preferredLanguage",
+        "themeMode",
+        "dailyGoalMinutes",
+        "dailyGoalPages",
+        "monthlyGoalBooks",
+        "cloudSyncEnabled",
+        "updatedAtClient",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SyncedLibraryBook": {
+      "title": "SyncedLibraryBook",
+      "description": "User library book metadata, favorites, queue state, and reading progress.",
+      "type": "object",
+      "properties": {
+        "bookId": { "type": "string" },
+        "title": { "type": "string" },
+        "authors": { "type": "string" },
+        "language": { "type": "string" },
+        "providerId": { "type": "string" },
+        "providerName": { "type": "string" },
+        "tier": { "type": "string", "enum": ["FREE", "PREMIUM"] },
+        "format": { "type": "string" },
+        "coverUrl": { "type": "string" },
+        "isFavorite": { "type": "boolean" },
+        "inQueue": { "type": "boolean" },
+        "readingStatus": { "type": "string" },
+        "currentChapterIndex": { "type": "integer" },
+        "currentScrollOffset": { "type": "integer" },
+        "currentPdfPage": { "type": "integer" },
+        "totalChaptersOrPages": { "type": "integer" },
+        "progressPercent": { "type": "number" },
+        "isRtl": { "type": "boolean" },
+        "bookJson": { "type": "string" },
+        "version": { "type": "integer" },
+        "updatedAtClient": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Must submit FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Must submit FieldValue.serverTimestamp()." }
+      },
+      "required": [
+        "bookId",
+        "title",
+        "authors",
+        "language",
+        "providerId",
+        "providerName",
+        "tier",
+        "format",
+        "isFavorite",
+        "inQueue",
+        "readingStatus",
+        "currentChapterIndex",
+        "currentScrollOffset",
+        "currentPdfPage",
+        "totalChaptersOrPages",
+        "progressPercent",
+        "isRtl",
+        "bookJson",
+        "version",
+        "updatedAtClient",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SyncedCollection": {
+      "title": "SyncedCollection",
+      "description": "Custom bookshelf collection grouping book IDs.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string" },
+        "bookIds": { "type": "array", "description": "List of book IDs in this shelf." },
+        "updatedAtClient": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Must submit FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Must submit FieldValue.serverTimestamp()." }
+      },
+      "required": ["name", "bookIds", "updatedAtClient", "createdAt", "updatedAt"]
+    },
+    "SyncedBookmark": {
+      "title": "SyncedBookmark",
+      "description": "Reader bookmark synced across user devices.",
+      "type": "object",
+      "properties": {
+        "bookId": { "type": "string" },
+        "chapterIndex": { "type": "integer" },
+        "chapterTitle": { "type": "string" },
+        "scrollOffset": { "type": "integer" },
+        "pdfPage": { "type": "integer" },
+        "snippet": { "type": "string" },
+        "updatedAtClient": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Must submit FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Must submit FieldValue.serverTimestamp()." }
+      },
+      "required": [
+        "bookId",
+        "chapterIndex",
+        "chapterTitle",
+        "scrollOffset",
+        "pdfPage",
+        "snippet",
+        "updatedAtClient",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SyncedHighlight": {
+      "title": "SyncedHighlight",
+      "description": "Reader highlight and personal annotation.",
+      "type": "object",
+      "properties": {
+        "bookId": { "type": "string" },
+        "chapterIndex": { "type": "integer" },
+        "paragraphIndex": { "type": "integer" },
+        "pdfPage": { "type": "integer" },
+        "selectedText": { "type": "string" },
+        "colorKey": { "type": "string" },
+        "note": { "type": "string" },
+        "updatedAtClient": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Must submit FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Must submit FieldValue.serverTimestamp()." }
+      },
+      "required": [
+        "bookId",
+        "chapterIndex",
+        "paragraphIndex",
+        "pdfPage",
+        "selectedText",
+        "colorKey",
+        "note",
+        "updatedAtClient",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SyncedStudyMaterial": {
+      "title": "SyncedStudyMaterial",
+      "description": "AI-generated summaries, quizzes, and flashcard decks.",
+      "type": "object",
+      "properties": {
+        "bookId": { "type": "string" },
+        "bookTitle": { "type": "string" },
+        "materialType": { "type": "string", "enum": ["SUMMARY", "QUIZ", "FLASHCARD_SET"] },
+        "level": { "type": "string" },
+        "payloadJson": { "type": "string" },
+        "updatedAtClient": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Must submit FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Must submit FieldValue.serverTimestamp()." }
+      },
+      "required": [
+        "bookId",
+        "bookTitle",
+        "materialType",
+        "level",
+        "payloadJson",
+        "updatedAtClient",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/profile/{docId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "User reading preferences, goals, and sync toggles."
+    },
+    "/users/{userId}/library/{bookId}": {
+      "schema": { "$ref": "#/entities/SyncedLibraryBook" },
+      "description": "User's synced library entries, favorites, queue state, and progress."
+    },
+    "/users/{userId}/collections/{collectionId}": {
+      "schema": { "$ref": "#/entities/SyncedCollection" },
+      "description": "User's synced reading collections."
+    },
+    "/users/{userId}/bookmarks/{bookmarkId}": {
+      "schema": { "$ref": "#/entities/SyncedBookmark" },
+      "description": "User's synced bookmarks."
+    },
+    "/users/{userId}/highlights/{highlightId}": {
+      "schema": { "$ref": "#/entities/SyncedHighlight" },
+      "description": "User's synced highlights and notes."
+    },
+    "/users/{userId}/study_materials/{materialId}": {
+      "schema": { "$ref": "#/entities/SyncedStudyMaterial" },
+      "description": "User's synced AI summaries, quizzes, and flashcard sets."
+    }
+  }
+}

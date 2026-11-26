@@ -1,0 +1,6 @@
+{
+  "name": "AYNOX Library",
+  "description": "Multilingual book discovery, free and premium digital library sources, offline downloads, and EPUB/PDF reader with Arabic RTL support.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
