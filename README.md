@@ -1,77 +1,239 @@
-# AYNOX-Library
+<div align="center">
+  <img src="docs/assets/aynox-hero.webp" alt="AYNOX-Library — digital knowledge and learning artwork" width="100%" />
 
-AYNOX Library is a native Android application (Kotlin + Jetpack Compose + Material 3) for structured, category-based multilingual book discovery across **414 unique verified online sources** organized into **12 Library Categories**, resilient offline EPUB/PDF/HTML/TXT reading with Arabic RTL support and interactive page curl, custom bookshelves, full UI personalization, and offline-first storage.
+  <h1>AYNOX-Library</h1>
+  <p><strong>Your personal gateway to books, research, and knowledge.</strong></p>
+  <p>A native Android library for discovering learning resources, organizing your reading, and studying with on-device tools.</p>
 
-> **Runtime Note:** This repository is a native Android (Kotlin + Jetpack Compose) project (`com.aistudio.aynoxlibrary.m7k2px`). Build and test verification run via `gradle` (`:app:testDebugUnitTest`, `:app:assembleDebug`).
+  <p>
+    <a href="https://github.com/AymenXD257/AYNOX-Library"><img src="https://img.shields.io/badge/Platform-Android-3DDC84?logo=android&logoColor=white" alt="Android" /></a>
+    <img src="https://img.shields.io/badge/Language-Kotlin-7F52FF?logo=kotlin&logoColor=white" alt="Kotlin" />
+    <img src="https://img.shields.io/badge/UI-Jetpack%20Compose-4285F4?logo=jetpackcompose&logoColor=white" alt="Jetpack Compose" />
+    <img src="https://img.shields.io/badge/Sources-414%20registered-6554C0" alt="414 registered sources" />
+    <img src="https://img.shields.io/badge/Themes-21-344563" alt="21 themes" />
+    <img src="https://img.shields.io/badge/Languages-English%20%7C%20Arabic%20%7C%20French-00897B" alt="English, Arabic and French" />
+  </p>
 
-## Implemented Features
+  <p>
+    <a href="#features">Features</a> ·
+    <a href="#screenshots">Screenshots</a> ·
+    <a href="#mathematics--bibmath">Bibm@th</a> ·
+    <a href="#technology-stack">Technology</a> ·
+    <a href="#build-from-source">Build</a>
+  </p>
+</div>
 
-- **414 Verified Online Sources Organized Across 12 Library Categories**
-  - **12 Library Categories (`LibraryCategory`)**:
-    1. Mathematics & Statistics (`math_stats`)
-    2. CS & Programming (`cs_programming`)
-    3. Science & Engineering (`science_engineering`)
-    4. Academic Research & Theses (`academic_research`)
-    5. Open Textbooks & Education (`open_textbooks`)
-    6. Arabic Libraries (`arabic_libraries`)
-    7. French Libraries (`french_libraries`)
-    8. English Libraries (`english_libraries`)
-    9. History & Humanities (`history_humanities`)
-    10. Literature & Public Domain (`literature_public_domain`)
-    11. Islamic Studies & Heritage (`islamic_heritage`)
-    12. General & Multidisciplinary (`general_multidisciplinary`)
-  - **Modular Source Adapters (`data/provider/`)**: Combines core libraries (`Gutendex`, `Open Library`, `Internet Archive`, `OpenAlex`, `Google Books`, `Apple Books`, `OPDS`), **complete Bibm@th integration (`bibmath_net` across all 19 live sections, 3,513 indexed items)** + **13 verified mathematics sources** (`OEIS`, `CultureMath ENS`, `NIST DLMF`, `Paul's Online Math Notes`, `Open Logic Project`, `J.S. Milne CourseNotes`, `Sheldon Axler`, `Boyd Stanford`, `Jiří Lebl`, `Oscar Levin Discrete Math`, `Stitz-Zeager`, `Columbia Stacks Project`, `Evan Chen Napkin`) + restored **`Numdam` (`numdam_oai`, direct PDFs)**, **71 GitHub catalogs** (`Exo7`, `Stanford CS221/229/230`, `Think Python/Stats/OS/Bayes2/DSP/Complexity2`, `ModSimPy`, `SICP`, `Fastbook`, `D2L.ai`, `Mathematics for Machine Learning`, `HoTT Book`, `Pro Git`, `The Rust Book`, `Crafting Interpreters`, `Open Data Structures`, `Book of Proof`, `Category Theory for Programmers`, `Eloquent JavaScript`, `Jeff Erickson Algorithms`, `Competitive Programmer's Handbook`, `Probabilistic ML`, `Statistical Rethinking`, `OSSU CS/Math/Bioinfo`, `OpenITI`, `Awesome` subject lists), **9 HAL & ISIDORE endpoints**, **3 public OPDS catalogs** (`Unglue.it`, `Kiwix`, `Ebooks Libres & Gratuits`), **47 Wikimedia multilingual catalogs** (`Wikisource`, `Wikibooks`, `Wikiversity`, `Wikiquote`, `Wikimedia Commons`, `Wikipedia`), **170 OAI-PMH 2.0 archives**, and **93 REST/GraphQL/Elastic/DSpace7/SRU/OSF/Feed catalogs**.
-  - Full audit of all **414 active sources** (`288` fully functional + `123` search-only metadata + `1` restricted + `2` temporarily unavailable in active catalog), **71 excluded sources**, and **1 rejected duplicate registration ID** (`hadith_cdn_mirror`, active under `hadith_api`) is documented in [`SOURCE_STATUS.md`](SOURCE_STATUS.md).
-  - **Accelerated Category-First & Cover-Reliable Search Architecture**:
-    - `0` network calls on cold startup or when browsing the 12-Category Explore Hub; category cards and headers display locally available book counts from Room (`cached_books` + `downloaded_books`) alongside source counts.
-    - Smart router selects **5–8 relevant enabled sources** per search across all 414 sources weighted by active category, regional/domain hints (Algeria/Maghreb, Psychology, Math, French Prepa/Bibm@th, CS/AI, Islamic Hadith vs Quran/Tafsir, Humanities), access type, functionality status, query language (`ar`/`fr`/`en`), and format (`PDF`/`EPUB`); opt-in **Search All Libraries** streams all matching enabled sources via `Semaphore(5)`, channel-coalesced batch emissions (`tryReceive`), and `4.5s` timeouts.
-    - End-to-end cover reliability via `CoverUrlHelper` (`http://` → `https://` upgrade, loopback preservation, Open Library `?default=false`, placeholder/1x1 pixel rejection), dedicated fast `imageOkHttpClient`, 48MB Coil disk cache, and clean title fallback cards.
-    - Categorized **Manage Sources** dialog with 12 collapsible categories, category-level switches, and one-tap presets (`Mathematics`, `Programming`, `Arabic`, `French`, `English`, `Academic`).
-- **5-Destination Persistent Navigation (`NavigationBar` / `NavigationRail`)**
-  - **Home**: Personalized greeting, live Online/Offline banner, **Reading Now** multi-book resume cards (`Page X / Y` or `Ch X / Y` + `%` + non-destructive Remove from Reading Now), metadata-driven Recommendations, Recently Added, Custom Shelves overview, and Categories.
-  - **Explore (Discover)**: Category Hub with Featured Libraries Strip & 12 Library Category cards, in-category detail header with `"Explore Top Books"`, access-type filters (`Public Domain`, `Open Access`, `Free`), included-source chips, `All` / `Free` / `Premium` modes, progressive streaming, and card-level **Continue Reading**, **Read Now**, and **Download & Read** actions.
-  - **My Library**: Dedicated **`Reading Now`** tab alongside `All`, `Favorites`, `Downloaded`, `Imported`, `History`, `Queue`, and **`Collections`**; custom bookshelves with colors, presets/custom covers, and drag-and-drop reordering; Android SAF import/export and duplicate file/URL checks.
-  - **Downloads**: Transfer queue with progress, Cancel, Retry, HTTP `Range` (`206 Partial Content`) Pause/Resume, and normalized `sourceUrl` + SHA-256 duplicate download prevention.
-  - **Profile / Settings**: `System`/`Light`/`Dark` mode, accent themes, gallery/preset app wallpapers, custom Arabic & Latin fonts (`Cairo`, `Amiri`, `Playfair`, etc.), reactive **Arabic (`العربية` + RTL)**, **English**, and **French (`Français`)** localization, Manage Sources, Offline Translation packs (`ML Kit`, strictly user-initiated), Storage & Cache management, and JSON Annotation Export via SAF.
-- **Professional Offline Reader**
-  - **EPUB 2/3, PDF (`PdfRenderer`), HTML, and TXT** with finger-driven **interactive page curl** + natural fold shadows, RTL Arabic & LTR English/French tap/drag zones, bounded 2-bitmap PDF rendering cache, exact anchor restoration across rotation/font resize, bookmarks, 5-color highlights + notes, in-book search, and user-approved offline translation overlay (`ML Kit`).
-- **Resilient Book Downloads & Multilingual Localization**
-  - Direct file resolution for `Open Library` / `Internet Archive` (`/metadata/{id}/files` filename & path-segment resolution instead of brittle `{id}.pdf` guesses) and URL-encoded `GitHubCatalogProvider` paths.
-  - Strict content inspection rejecting HTML/XHTML/JSON masquerades on PDF/EPUB URLs, BOM-tolerant `%PDF-` signature validation, HTTP redirect/`Accept` header support, `.part` cleanup, and `"Open Official Source"` fallback links on download failures.
-  - Corrected `"Online"` (`"عبر الإنترنت"` in Arabic, `"En ligne"` in French) localization across all discovery, navigation, printing, and monetization controls.
-- **Native Android Printing & Printable PDF Export (`BookPrintManager`)**
-  - **PDF Books (`PdfStreamingPrintAdapter`)**: Direct Android `PrintManager` streaming via `PrintDocumentAdapter` with low-memory per-page `PdfRenderer` monochrome support and `PageRange` filtering.
-  - **EPUB / HTML / TXT Books**: Multi-page printable PDF generation (`StaticLayout` + bundled TTF fonts `Cairo`, `Amiri`, `Noto Naskh Arabic`, `Playfair Display`, `Plus Jakarta Sans` + Android `PdfDocument` with `PDFBox` vector fallback), honoring RTL Arabic direction, user font size, line height, margins, justification, running chapter headers, page footers, and job cancellation.
-  - Accessible directly from both `ReaderScreen` and `LibraryScreen` with Android SAF `"Save / Export Printable PDF"` fallback (`CreateDocument("application/pdf")`) when system print services are unavailable.
-  - **DRM & Copyright Enforcement**: Books flagged `isDrmProtected` strictly block printing and printable PDF export (`PrintLaunchResult.DrmBlocked` / `SecurityException`).
-- **Database & APK Optimization**
-  - Room `AppDatabase` **v9** with non-destructive `MIGRATION_1_2` through `MIGRATION_8_9`, targeted query indices, and bounded cache pruning (`search_cache <= 60`, `cached_books <= 250`).
+---
 
-## Architecture
+## Overview
 
-- `core/i18n/`: `AppLanguage`, `AynoxStrings` (`EnglishStrings`, `ArabicStrings`, `FrenchStrings`), `LocalAynoxStrings`
-- `core/model/`: `BookItem`, `LibraryCategory` (12 categories), `SourceAccessType`, `SourceFunctionalityStatus`, `SearchQuery`, `FormatFilter`, `AvailabilityFilter`, `YearFilter`, `BookCategories`, `ProviderStatus`, `ProviderDescriptor`
-- `core/network/`: `NetworkModule`, `CoverUrlHelper`, `RetryBackoffInterceptor`, `NetworkErrorMapper`, `NetworkConnectivityObserver`
-- `data/provider/`: `BookProvider`, `VerifiedSourceRegistry` (414 sources + category-aware router), `BibMathProvider` (`bibmath_catalog.json.gz`), `MathCatalogProvider`, `VerifiedSourcesMathCatalog`, `VerifiedSourcesOaiCatalog`, `VerifiedSourcesExpansionCatalog`, `VerifiedSources300Catalog`, `VerifiedSources400Catalog`, `ExpansionCatalogProviders`, `ExpansionJsonParsers`, `ExpansionXmlParsers`, `ArchiveMetadataResolver`, `ExpandedSourceCatalog`, `AcademicAndDigitalRestProviders`, plus `GitHubCatalogProvider`, `HalArchiveProvider`, `OaiPmhProvider`, `OpdsPublicProvider`, `MediaWikiBookProvider`, `RestCatalogProviders`, `GutendexProvider`, `OpenLibraryProvider`, `InternetArchiveProvider`, `OpenAlexBooksProvider`, `GoogleBooksProvider`, `AppleBooksProvider`, `OpdsPremiumProvider`
-- `data/local/`: Room `AppDatabase` (v9 + `MIGRATION_1_2`..`MIGRATION_8_9`), `LibraryDao`, entities, and DataStore `PreferencesStore`
-- `data/repository/`: `BookSearchRepository`, `DownloadRepository`, `ReaderRepository`, `LibraryCollectionsRepository`, `FirestoreSyncRepository`, `ReadingStatsRepository`
-- `reader/`: `EpubParser`, `PdfReaderEngine`, `PlainTextParser`, `PageCurlPhysics`, `BookPaginationHelper`, `BookPrintManager`, `MlKitTranslationManager`
-- `ui/`: Material 3 screens (`HomeScreen`, `DiscoverScreen`, `LibraryScreen`, `DownloadsScreen`, `SettingsScreen`, `BookDetailScreen`, `ReaderScreen`, `FilterScreen`, `StatisticsScreen`), `CategoryExploreComponents`, `ManageSourcesDialog`, & ViewModels
+**AYNOX-Library** is a native Android application built with **Kotlin**, **Jetpack Compose**, and **Material 3**. It brings together discovery from a broad catalog of educational and research sources with a personal reading library, multiple document readers, and lightweight on-device study assistance.
 
-## Build & Test Instructions
+The project is designed around three ideas:
 
-```bash
-# Run all unit & Robolectric tests (with Firebase Auth & Firestore emulators for sync rule tests)
-firebase emulators:exec --only auth,firestore "gradle :app:testDebugUnitTest"
+- **Discover:** search across books, open educational resources, university repositories, and specialist libraries.
+- **Organize:** keep a personal library with favorites, collections, bookmarks, highlights, downloads, and reading progress.
+- **Study:** read supported formats, work with mathematical content, translate text, and use a local AI assistant.
 
-# Run offline/unit & Robolectric tests
-gradle :app:testDebugUnitTest --tests "com.example.*"
+> The hero image above is illustrative project artwork. The screenshot below is captured from the actual application.
 
-# Build Debug APK
-gradle :app:assembleDebug
+## Features
+
+### Discovery and search
+
+- **414 registered source entries** across mathematics, statistics, programming, science, engineering, academic research, open textbooks, and multilingual libraries.
+- Source management with source-level availability classifications.
+- Smart search routing that selects a focused set of relevant providers, with an option to search all libraries.
+- Search ranking designed around title, author, subject, language, and educational relevance.
+- Cover-aware book discovery and source-specific metadata handling.
+- Bounded provider concurrency, request timeouts, and cancellation of stale searches.
+
+### Personal library
+
+- Favorites and custom collections.
+- Bookmarks and reading highlights.
+- Reading history and progress tracking.
+- Download management with format-aware handling.
+- Local persistence using Room and DataStore.
+
+### Reading experience
+
+- Dedicated support paths for **PDF, EPUB, HTML, and TXT** content.
+- EPUB and HTML content extraction for readable in-app study material.
+- Mathematical formula and notation rendering for supported HTML/EPUB content.
+- Reader controls and reading-position support.
+- Graceful external-page fallback when a source cannot be rendered reliably in-app.
+
+> Download availability depends on the individual provider and the formats it actually exposes. Search-only and preview-only records are not presented as downloadable files.
+
+### On-device study tools
+
+- Local Qwen-based assistant powered by **LiteRT-LM**; the model runs on the device after it has been obtained by the user.
+- On-device translation through **Google ML Kit**, subject to the availability of the required language models.
+- No Gemini, OpenRouter, or cloud-hosted LLM is required by the local AI pipeline.
+
+### Personalization and accessibility
+
+- **21 themes**, including Graphite and AMOLED Black.
+- English, Arabic, and French interface support.
+- Right-to-left layout support for Arabic.
+- Material 3-based interface and adaptive Compose layouts.
+
+## Screenshots
+
+<div align="center">
+  <img src="docs/assets/discover-screen.webp" alt="AYNOX-Library Discover screen showing searchable library categories and source counts" width="340" />
+  <p><em>Discover — browse subject areas and manage the registered libraries.</em></p>
+</div>
+
+More screenshots can be added to `docs/assets/` as new screens are captured from the running app. Only genuine app captures should be placed in this gallery.
+
+## Mathematics & Bibm@th
+
+AYNOX-Library includes a dedicated **Bibm@th** catalog integration for publicly accessible mathematics learning material.
+
+The bundled catalog snapshot reported by the project contains:
+
+| Catalog item | Count |
+|---|---:|
+| Unique indexed entries | **3,513** |
+| Public sections represented | **19** |
+| PDF entries | **496** |
+| HTML pages | **2,791** |
+| Interactive automatismes previews | **226** |
+
+The integration is designed to preserve the original French content, canonical page links, educational structure, and mathematical notation. It supports searching and in-app reading for supported HTML content, with an external-page fallback when needed.
+
+The catalog intentionally distinguishes downloadable files from HTML pages and interactive previews. It does **not** invent PDF downloads for online-only exercises.
+
+Additional mathematics sources reported in the source catalog include resources such as **OEIS**, **NIST Digital Library of Mathematical Functions**, **The Stacks Project**, **Open Logic Project**, and university mathematics notes and textbooks.
+
+> Catalog totals describe the bundled index snapshot and may change as upstream websites update their content or availability.
+
+## Source availability
+
+The latest project source-status report recorded the following distribution across the 414 registered source entries:
+
+| Status | Entries | Meaning |
+|---|---:|---|
+| Fully functional | **288** | Search and at least one supported content/download path are available. |
+| Search only | **123** | Search results are available, but an in-app downloadable file path is not verified. |
+| Restricted | **1** | Access is limited by the source. |
+| Unavailable | **2** | The source was not usable during the status audit. |
+
+These are project audit figures, not a guarantee that every upstream service is continuously online. Provider availability can change independently of the app.
+
+## Technology stack
+
+| Area | Technology |
+|---|---|
+| Language | Kotlin |
+| UI | Jetpack Compose, Material 3 |
+| Architecture | ViewModels, repositories, provider interfaces, dependency injection via app container |
+| Local database | Room |
+| Preferences | DataStore |
+| Navigation | Navigation Compose |
+| Networking | OkHttp and provider-specific parsers |
+| Image loading | Coil |
+| Local AI | Qwen model with LiteRT-LM |
+| Translation | Google ML Kit Translation |
+| Testing | JUnit and Robolectric |
+
+## Architecture at a glance
+
+```text
+Compose UI
+  ├── Home / Discover / Library / Reader / Settings
+  └── ViewModels
+        │
+        ▼
+Repositories and app container
+  ├── Book search and ranking
+  ├── Download and reading state
+  └── Local library persistence
+        │
+        ├── Provider registry ──> 414 registered source entries
+        ├── Room / DataStore
+        ├── Reader engines ─────> PDF / EPUB / HTML / TXT
+        └── On-device tools ────> Local Qwen / ML Kit
 ```
 
-## APK Location
+The application is designed not to perform provider discovery requests at startup. Network activity is initiated by user-facing discovery/search or other network-dependent actions.
 
-- Debug APK: `app/build/outputs/apk/debug/app-debug.apk`
-- Release APK: `app/build/outputs/apk/release/app-release.apk` (when upload keystore env vars are configured)
+## Build from source
+
+### Requirements
+
+- Android Studio with the Android SDK components required by the project.
+- A compatible JDK for the Gradle wrapper.
+- Git.
+
+### Clone
+
+```bash
+git clone https://github.com/AymenXD257/AYNOX-Library.git
+cd AYNOX-Library
+```
+
+### Build the debug APK
+
+On Linux or macOS:
+
+```bash
+chmod +x gradlew
+./gradlew :app:assembleDebug
+```
+
+On Windows PowerShell:
+
+```powershell
+.\gradlew.bat :app:assembleDebug
+```
+
+The debug APK is generated at:
+
+```text
+app/build/outputs/apk/debug/app-debug.apk
+```
+
+### Local configuration
+
+Some optional Firebase-related project components may require a configuration file from your own Firebase project. Keep local configuration, signing keys, service credentials, and private tokens out of source control. Do not copy another developer's signing key into your build.
+
+## Project principles
+
+- Native Android implementation; not a Flutter wrapper.
+- Local-first reading, library data, and AI assistance.
+- No cloud LLM dependency in the local AI assistant.
+- No fabricated download links or unsupported format claims.
+- Respect upstream source access restrictions and content availability.
+- Preserve source attribution by retaining links to the original providers.
+
+## Contributing
+
+Issues and focused pull requests are welcome. Before proposing a provider integration, please verify that the source is publicly reachable, identify its real search and content endpoints, and document whether it supports search, preview, reading, and downloading.
+
+For bug reports, include:
+
+- Android version and device model.
+- App screen and steps to reproduce.
+- Relevant sanitized log output.
+- Provider name and content URL, when the issue concerns a source.
+
+Never include API tokens, signing keys, private credentials, or personal library data in an issue.
+
+## Credits and content ownership
+
+AYNOX-Library indexes and links to independent third-party libraries and repositories. Their books, articles, metadata, logos, and websites remain the property of their respective owners and are governed by their own licenses and access terms. Please consult the original provider before reusing any third-party content.
+
+## License
+
+A repository license has not been specified in this README package. Until a license is added by the maintainer, do not assume that the source code is available for unrestricted reuse.
+
+---
+
+<div align="center">
+  <strong>AYNOX-Library</strong><br />
+  <sub>Discover more. Read smarter. Keep learning.</sub><br />
+  <a href="https://github.com/AymenXD257/AYNOX-Library">GitHub Repository</a>
+</div>
