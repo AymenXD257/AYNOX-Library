@@ -10,7 +10,9 @@ import com.example.core.model.ProviderStatus
 import com.example.core.model.ProviderStatusState
 import com.example.core.model.ProviderTier
 import com.example.core.model.SearchQuery
+import com.example.core.network.CoverUrlHelper
 import com.example.core.network.NetworkErrorMapper
+import com.example.core.network.executeCancellable
 import com.example.core.network.executeWithRetry
 import java.io.ByteArrayInputStream
 import java.util.concurrent.ConcurrentHashMap
@@ -109,29 +111,54 @@ class OaiPmhProvider(
 
   private suspend fun loadOrHarvestRecords(): List<BookItem> {
     sessionCache[descriptor.id]?.let { return it }
-    val items =
-      executeWithRetry(descriptor.name, maxAttempts = 2) {
-        withContext(Dispatchers.IO) {
-          val url =
-            config.endpointUrl.toHttpUrl().newBuilder()
-              .addQueryParameter("verb", "ListRecords")
-              .addQueryParameter("metadataPrefix", config.metadataPrefix)
-              .build()
-          client.newCall(Request.Builder().url(url).get().build()).execute().use { res ->
-            if (!res.isSuccessful) throw NetworkErrorMapper.fromHttpCode(res.code, descriptor.name)
-            parseOaiDcXml(res.body?.string().orEmpty())
+    val collected = mutableListOf<BookItem>()
+    var token: String? = null
+    var pagesFetched = 0
+    val maxPages = 3 // initial page + up to 2 bounded resumptionToken follow-up pages
+    while (pagesFetched < maxPages) {
+      val page =
+        executeWithRetry(descriptor.name, maxAttempts = 2) {
+          withContext(Dispatchers.IO) {
+            val builder =
+              config.endpointUrl.toHttpUrl().newBuilder()
+                .addQueryParameter("verb", "ListRecords")
+            if (token != null) {
+              builder.addQueryParameter("resumptionToken", token)
+            } else {
+              builder.addQueryParameter("metadataPrefix", config.metadataPrefix)
+            }
+            val url = builder.build()
+            client.newCall(Request.Builder().url(url).get().build()).executeCancellable { res ->
+              if (!res.isSuccessful) throw NetworkErrorMapper.fromHttpCode(res.code, descriptor.name)
+              parseOaiDcPage(res.body?.string().orEmpty())
+            }
           }
         }
+      collected += page.items
+      pagesFetched++
+      val nextToken = page.resumptionToken
+      if (collected.size >= MIN_USABLE_RECORDS || nextToken.isNullOrBlank()) {
+        break
       }
-    if (items.isNotEmpty()) {
-      sessionCache[descriptor.id] = items
+      token = nextToken
     }
-    return items
+    val deduped = collected.distinctBy { it.id }
+    if (deduped.isNotEmpty()) {
+      sessionCache[descriptor.id] = deduped
+    }
+    return deduped
   }
 
-  internal fun parseOaiDcXml(xml: String): List<BookItem> {
-    val trimmed = xml.trim()
-    if (trimmed.isBlank() || !trimmed.startsWith("<")) return emptyList()
+  internal data class OaiParsedPage(
+    val items: List<BookItem>,
+    val resumptionToken: String?,
+  )
+
+  internal fun parseOaiDcXml(xml: String): List<BookItem> = parseOaiDcPage(xml).items
+
+  internal fun parseOaiDcPage(xml: String): OaiParsedPage {
+    val trimmed = xml.trimStart('\uFEFF').trim()
+    if (trimmed.isBlank() || !trimmed.startsWith("<")) return OaiParsedPage(emptyList(), null)
     val factory =
       DocumentBuilderFactory.newInstance().apply {
         isNamespaceAware = true
@@ -141,9 +168,20 @@ class OaiPmhProvider(
     val recordNodes = doc.getElementsByTagNameNS("*", "record")
     val fallbackNodes = if (recordNodes.length > 0) recordNodes else doc.getElementsByTagName("record")
 
+    val tokenNodes = doc.getElementsByTagNameNS("*", "resumptionToken")
+    val fallbackTokenNodes = if (tokenNodes.length > 0) tokenNodes else doc.getElementsByTagName("resumptionToken")
+    val resumptionToken =
+      if (fallbackTokenNodes.length > 0) fallbackTokenNodes.item(0)?.textContent?.trim()?.takeIf { it.isNotBlank() }
+      else null
+
     val books = mutableListOf<BookItem>()
     for (i in 0 until fallbackNodes.length) {
       val rec = fallbackNodes.item(i) as? Element ?: continue
+      val headerNodes = rec.getElementsByTagNameNS("*", "header")
+      val headerEl = (if (headerNodes.length > 0) headerNodes.item(0) else rec.getElementsByTagName("header").item(0)) as? Element
+      if (headerEl?.getAttribute("status")?.trim()?.equals("deleted", ignoreCase = true) == true) {
+        continue
+      }
       var title = ""
       var description: String? = null
       var publisher: String? = null
@@ -161,6 +199,20 @@ class OaiPmhProvider(
           if (oaiId.isBlank() && !txt.startsWith("http")) oaiId = txt
           if (txt.startsWith("http://") || txt.startsWith("https://")) identifiers += txt
         }
+      }
+      val relEls = rec.getElementsByTagNameNS("*", "relation")
+      for (k in 0 until relEls.length) {
+        val txt = relEls.item(k).textContent.trim()
+        if (txt.startsWith("http://") || txt.startsWith("https://")) identifiers += txt
+      }
+      var hasPdfFormat = false
+      val fmtEls = rec.getElementsByTagNameNS("*", "format")
+      for (k in 0 until fmtEls.length) {
+        val txt = fmtEls.item(k).textContent.trim()
+        if (txt.equals("application/pdf", ignoreCase = true) || txt.equals("pdf", ignoreCase = true)) {
+          hasPdfFormat = true
+        }
+        if (txt.startsWith("http://") || txt.startsWith("https://")) identifiers += txt
       }
 
       val dcTitles = rec.getElementsByTagNameNS("*", "title")
@@ -209,14 +261,37 @@ class OaiPmhProvider(
       }
 
       val downloadOptions = mutableListOf<BookDownloadOption>()
+      val coverCandidates = mutableListOf<String>()
       var previewUrl: String? = null
       identifiers.distinct().forEach { link ->
+        val lower = link.lowercase()
+        val isNumdamItemPdf = hasPdfFormat && NUMDAM_ITEM_REGEX.matches(link)
+        val isLandingPage =
+          lower.endsWith(".htm") ||
+            lower.endsWith(".html") ||
+            lower.endsWith(".xhtml") ||
+            lower.contains("/handle/") ||
+            lower.contains("doi.org/") ||
+            lower.contains("/view/")
+        val isDirectPdf =
+          lower.endsWith(".pdf") ||
+            lower.contains(".pdf?") ||
+            lower.contains("/cgi/viewcontent.cgi") ||
+            (!isLandingPage && (lower.contains("/bitstream/") || lower.contains("/download/") || lower.contains("/pdf/")))
         when {
-          link.endsWith(".pdf", true) || link.contains("/download/", true) || link.contains("bitstream", true) ->
+          isNumdamItemPdf -> {
+            downloadOptions += BookDownloadOption(BookFormat.PDF, "${link.trimEnd('/')}.pdf", "application/pdf", "PDF")
+            if (previewUrl == null) previewUrl = link
+          }
+          isDirectPdf ->
             downloadOptions += BookDownloadOption(BookFormat.PDF, link, "application/pdf", "PDF")
-          link.endsWith(".epub", true) ->
+          lower.endsWith(".epub") || lower.contains(".epub?") ->
             downloadOptions += BookDownloadOption(BookFormat.EPUB, link, "application/epub+zip", "EPUB")
-          else -> if (previewUrl == null) previewUrl = link
+          lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png") || lower.webpCheck() ||
+            lower.contains(".jpg?") || lower.contains(".png?") || lower.contains("/thumbnail") || lower.contains("/coverimage") || lower.contains("/cover/") ->
+            coverCandidates += link
+          !lower.contains("openarchives.org") && !lower.contains("purl.org/dc") && !lower.contains("w3.org/") ->
+            if (previewUrl == null) previewUrl = link
         }
       }
 
@@ -233,13 +308,14 @@ class OaiPmhProvider(
           subjects = (subjects + config.defaultSubject).distinct().take(5),
           language = language,
           publishedDate = publishedDate,
+          coverUrl = CoverUrlHelper.selectBestCoverUrl(coverCandidates),
           downloadOptions = downloadOptions.distinctBy { it.url },
           previewUrl = previewUrl,
           isFree = true,
-          accessLabel = if (downloadOptions.isNotEmpty()) "${descriptor.name} • Open Access" else "${descriptor.name} • OAI-PMH",
+          accessLabel = if (downloadOptions.isNotEmpty()) "${descriptor.name} • Open Access" else "${descriptor.name} • Metadata Record",
         )
     }
-    return books
+    return OaiParsedPage(books, resumptionToken)
   }
 
   private fun filterRecords(records: List<BookItem>, query: SearchQuery): List<BookItem> {
@@ -256,7 +332,11 @@ class OaiPmhProvider(
   }
 
   companion object {
+    private const val MIN_USABLE_RECORDS = 5
+    private val NUMDAM_ITEM_REGEX = Regex("""^https?://(?:www\.)?numdam\.org/item/[^/?#]+/?$""", RegexOption.IGNORE_CASE)
     private val sessionCache = ConcurrentHashMap<String, List<BookItem>>()
+
+    private fun String.webpCheck(): Boolean = endsWith(".webp")
 
     fun clearSessionCache() {
       sessionCache.clear()

@@ -129,9 +129,10 @@ class PdfReaderEngine internal constructor(
         val safeIndex = pageIndex.coerceIn(0, total - 1)
         val key = safeIndex to nightInvert
         val width = maxSafeZoomedRenderWidthPx(targetWidthPx, zoomScale)
+        val widthTolerance = if (zoomScale <= 1.05f) 128 else 72
         cachedBitmaps[key]?.let { existing ->
           val existingWidth = cachedWidths[key] ?: existing.width
-          if (!existing.isRecycled && kotlin.math.abs(existingWidth - width) <= 72) {
+          if (!existing.isRecycled && kotlin.math.abs(existingWidth - width) <= widthTolerance) {
             return@withContext existing
           }
         }
@@ -205,6 +206,19 @@ class PdfReaderEngine internal constructor(
   }
 
   private fun invertBitmap(src: Bitmap): Bitmap {
+    if (src.isMutable && src.width > 0 && src.height > 0) {
+      val width = src.width
+      val height = src.height
+      val row = IntArray(width)
+      for (y in 0 until height) {
+        src.getPixels(row, 0, width, 0, y, width, 1)
+        for (x in 0 until width) {
+          row[x] = row[x] xor 0x00FFFFFF
+        }
+        src.setPixels(row, 0, width, 0, y, width, 1)
+      }
+      return src
+    }
     return try {
       val paint = android.graphics.Paint()
       val matrix =

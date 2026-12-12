@@ -20,6 +20,26 @@ data class ReaderPageSlice(
  */
 object BookPaginationHelper {
 
+  private val WHITESPACE_REGEX = Regex("\\s+")
+
+  private data class PaginationCacheKey(
+    val docIdentityHash: Int,
+    val docTitle: String,
+    val chapterCount: Int,
+    val fontSizeBits: Int,
+    val lineHeightBits: Int,
+    val marginBits: Int,
+    val widthDpInt: Int,
+    val heightDpInt: Int,
+    val forceRtl: Boolean,
+  )
+
+  private val sliceCache =
+    object : LinkedHashMap<PaginationCacheKey, List<ReaderPageSlice>>(6, 0.75f, true) {
+      override fun removeEldestEntry(eldest: MutableMap.MutableEntry<PaginationCacheKey, List<ReaderPageSlice>>?): Boolean =
+        size > 4
+    }
+
   fun paginate(
     document: ParsedBookDocument,
     fontSizeSp: Float,
@@ -31,6 +51,22 @@ object BookPaginationHelper {
   ): List<ReaderPageSlice> {
     if (document.chapters.isEmpty()) return emptyList()
 
+    val cacheKey =
+      PaginationCacheKey(
+        docIdentityHash = System.identityHashCode(document),
+        docTitle = document.title,
+        chapterCount = document.chapters.size,
+        fontSizeBits = fontSizeSp.toRawBits(),
+        lineHeightBits = lineHeightMultiplier.toRawBits(),
+        marginBits = marginDp.toRawBits(),
+        widthDpInt = viewportWidthDp.toInt(),
+        heightDpInt = viewportHeightDp.toInt(),
+        forceRtl = forceRtl,
+      )
+    synchronized(sliceCache) {
+      sliceCache[cacheKey]?.let { return it }
+    }
+
     val usableWidthDp = (viewportWidthDp - marginDp * 2f).coerceAtLeast(160f)
     val usableHeightDp = (viewportHeightDp - 48f).coerceAtLeast(180f)
     val avgCharWidthDp = (fontSizeSp * 0.52f).coerceAtLeast(6.0f)
@@ -38,7 +74,7 @@ object BookPaginationHelper {
     val lineHeightDp = (fontSizeSp * lineHeightMultiplier).coerceAtLeast(14f)
     val maxLinesPerPage = max(2, (usableHeightDp / lineHeightDp).toInt() - 1)
 
-    val allChapterSlices = mutableListOf<List<Pair<String, List<ReaderParagraph>>>>()
+    val allChapterSlices = ArrayList<List<Pair<String, List<ReaderParagraph>>>>(document.chapters.size)
 
     for (chapter in document.chapters) {
       val chapterPages = mutableListOf<List<ReaderParagraph>>()
@@ -60,7 +96,7 @@ object BookPaginationHelper {
 
         if (estimatedLines > maxLinesPerPage && currentParagraphs.isEmpty()) {
           // Split long paragraphs proportionally to available lines & characters at any zoom level
-          val words = paraText.split(Regex("\\s+"))
+          val words = paraText.split(WHITESPACE_REGEX)
           val wordsPerLine = max(2, charsPerLine / 5)
           val maxWordsPerPage = max(4, (maxLinesPerPage - 1).coerceAtLeast(1) * wordsPerLine)
           var start = 0
@@ -101,6 +137,9 @@ object BookPaginationHelper {
             paragraphs = paras,
           )
       }
+    }
+    synchronized(sliceCache) {
+      sliceCache[cacheKey] = flat
     }
     return flat
   }

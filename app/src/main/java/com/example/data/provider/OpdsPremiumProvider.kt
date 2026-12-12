@@ -9,7 +9,9 @@ import com.example.core.model.ProviderStatus
 import com.example.core.model.ProviderStatusState
 import com.example.core.model.ProviderTier
 import com.example.core.model.SearchQuery
+import com.example.core.network.CoverUrlHelper
 import com.example.core.network.NetworkErrorMapper
+import com.example.core.network.executeCancellable
 import com.example.core.network.executeWithRetry
 import com.example.data.local.OpdsServerConfig
 import java.io.ByteArrayInputStream
@@ -82,7 +84,7 @@ class OpdsPremiumProvider(
             val reqBuilder = Request.Builder().url(targetUrl).get()
             applyAuthHeader(reqBuilder, targetUrl, config)
 
-            client.newCall(reqBuilder.build()).execute().use { res ->
+            client.newCall(reqBuilder.build()).executeCancellable { res ->
               if (!res.isSuccessful) {
                 throw NetworkErrorMapper.fromHttpCode(res.code, config.serverName.ifBlank { descriptor.name })
               }
@@ -190,7 +192,8 @@ class OpdsPremiumProvider(
       var issued: String? = null
       var priceText: String? = null
       var buyUrl: String? = null
-      var coverUrl: String? = null
+      val fullCoverCandidates = mutableListOf<String>()
+      val thumbCoverCandidates = mutableListOf<String>()
       val authors = mutableListOf<String>()
       val subjects = mutableListOf<String>()
       val downloads = mutableListOf<BookDownloadOption>()
@@ -231,8 +234,13 @@ class OpdsPremiumProvider(
             val resolved = resolveUrl(feedBaseUrl, href)
             if (resolved.isNotBlank()) {
               when {
-                rel.contains("image") || type.startsWith("image/") ->
-                  if (coverUrl == null) coverUrl = resolved
+                rel.contains("image") || rel.contains("thumbnail") || type.startsWith("image/") -> {
+                  if ("thumbnail" in rel) {
+                    thumbCoverCandidates += resolved
+                  } else {
+                    fullCoverCandidates += resolved
+                  }
+                }
                 rel.contains("buy") ->
                   buyUrl = resolved
                 rel.contains("acquisition") || type.contains("epub") || type.contains("pdf") -> {
@@ -250,6 +258,11 @@ class OpdsPremiumProvider(
       }
 
       val isFree = priceText == null || priceText.contains("0.00")
+      val bestCoverUrl =
+        CoverUrlHelper.selectBestCoverUrl(
+          candidates = fullCoverCandidates + thumbCoverCandidates,
+          baseUrl = feedBaseUrl,
+        )
       books +=
         BookItem(
           id = "opds_${(id.ifBlank { title }).hashCode()}",
@@ -262,7 +275,7 @@ class OpdsPremiumProvider(
           subjects = subjects.take(5),
           language = language,
           publishedDate = issued,
-          coverUrl = coverUrl,
+          coverUrl = bestCoverUrl,
           downloadOptions = downloads.toList(),
           buyUrl = buyUrl,
           previewUrl = buyUrl,

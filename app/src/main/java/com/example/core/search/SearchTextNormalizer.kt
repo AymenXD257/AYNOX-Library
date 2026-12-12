@@ -109,8 +109,9 @@ object SearchTextNormalizer {
    * Extracts normalized tokens preserving single-digit level/part numbers ("1", "2", "3")
    * and splitting glued alphanumeric tokens like "algebre1" -> ["algebre1", "algebre", "1"].
    */
-  fun extractWords(input: String): List<String> {
-    val norm = normalize(input)
+  fun extractWords(input: String): List<String> = extractWordsFromNormalized(normalize(input))
+
+  fun extractWordsFromNormalized(norm: String): List<String> {
     if (norm.isEmpty()) return emptyList()
     val result = LinkedHashSet<String>()
     var i = 0
@@ -173,6 +174,36 @@ object SearchTextNormalizer {
     return out
   }
 
+  /**
+   * Returns space-joined [splitNormalizedWords] in a single allocation, plus `" $joined "` form when requested.
+   */
+  fun joinSplitWords(normalizedText: String, padded: Boolean = false): String {
+    if (normalizedText.isBlank()) return ""
+    val len = normalizedText.length
+    val sb = StringBuilder(len + if (padded) 2 else 0)
+    if (padded) sb.append(' ')
+    var i = 0
+    var hasToken = false
+    while (i < len) {
+      while (i < len && normalizedText[i] == ' ') i++
+      if (i >= len) break
+      val segStart = i
+      val segIsDigit = normalizedText[i].isDigit()
+      while (i < len && normalizedText[i] != ' ' && normalizedText[i].isDigit() == segIsDigit) {
+        i++
+      }
+      val tokLen = i - segStart
+      if (tokLen >= 2 || segIsDigit || (tokLen == 1 && normalizedText[segStart] == 'i')) {
+        if (hasToken) sb.append(' ')
+        sb.append(normalizedText, segStart, i)
+        hasToken = true
+      }
+    }
+    if (!hasToken) return ""
+    if (padded) sb.append(' ')
+    return sb.toString()
+  }
+
   fun extractDistinctiveWords(input: String): List<String> =
     extractWords(input).filter { tok ->
       !tok.all { it.isDigit() } &&
@@ -181,20 +212,42 @@ object SearchTextNormalizer {
         tok.length >= 2
     }
 
-  fun extractLevelTokens(input: String): List<String> {
-    val norm = normalize(input)
-    val cleanedForLevel =
-      if (norm.any { it.isDigit() }) EDITION_MARKER_REGEX.replace(norm, " ") else norm
-    val words = splitNormalizedWords(cleanedForLevel)
-    val levels = LinkedHashSet<String>()
-    words.forEach { w ->
-      when (w) {
-        "1", "i", "l1", "s1", "1st", "first", "one" -> levels += "1"
-        "2", "ii", "l2", "s2", "2nd", "second", "two" -> levels += "2"
-        "3", "iii", "l3", "s3", "3rd", "third", "three" -> levels += "3"
+  fun extractLevelTokens(input: String): List<String> =
+    extractLevelTokensFromNormalized(normalize(input))
+
+  fun extractLevelTokensFromNormalized(norm: String): List<String> {
+    if (norm.isEmpty()) return emptyList()
+    var hasDigit = false
+    for (i in 0 until norm.length) {
+      if (norm[i].isDigit()) {
+        hasDigit = true
+        break
       }
     }
-    return levels.toList()
+    val cleanedForLevel =
+      if (hasDigit) EDITION_MARKER_REGEX.replace(norm, " ") else norm
+    val len = cleanedForLevel.length
+    val levels = LinkedHashSet<String>(2)
+    var i = 0
+    while (i < len) {
+      while (i < len && cleanedForLevel[i] == ' ') i++
+      if (i >= len) break
+      val segStart = i
+      val segIsDigit = cleanedForLevel[i].isDigit()
+      while (i < len && cleanedForLevel[i] != ' ' && cleanedForLevel[i].isDigit() == segIsDigit) {
+        i++
+      }
+      val tokLen = i - segStart
+      if (tokLen >= 2 || segIsDigit || (tokLen == 1 && cleanedForLevel[segStart] == 'i')) {
+        val tok = cleanedForLevel.substring(segStart, i)
+        when (tok) {
+          "1", "i", "l1", "s1", "1st", "first", "one" -> levels += "1"
+          "2", "ii", "l2", "s2", "2nd", "second", "two" -> levels += "2"
+          "3", "iii", "l3", "s3", "3rd", "third", "three" -> levels += "3"
+        }
+      }
+    }
+    return if (levels.isEmpty()) emptyList() else levels.toList()
   }
 
   fun containsNormalized(haystack: String, needle: String): Boolean {
@@ -203,23 +256,215 @@ object SearchTextNormalizer {
     return normalize(haystack).contains(normNeedle)
   }
 
+  private fun hasDigitChar(s: String): Boolean {
+    for (i in 0 until s.length) {
+      if (s[i].isDigit()) return true
+    }
+    return false
+  }
+
+  private fun containsSingleWordOnAlphaDigitBoundary(haystack: String, word: String): Boolean {
+    val hLen = haystack.length
+    val wLen = word.length
+    if (wLen == 0 || wLen > hLen) return false
+    var fromIndex = 0
+    while (fromIndex <= hLen - wLen) {
+      val idx = haystack.indexOf(word, fromIndex)
+      if (idx < 0) return false
+      val beforeOk = idx == 0 || haystack[idx - 1] == ' ' || haystack[idx - 1].isDigit()
+      val afterIdx = idx + wLen
+      val afterOk = afterIdx == hLen || haystack[afterIdx] == ' ' || haystack[afterIdx].isDigit()
+      if (beforeOk && afterOk) return true
+      fromIndex = idx + 1
+    }
+    return false
+  }
+
   /**
    * Checks whether [normalizedPhrase] appears on whole-word boundaries within [normalizedHaystack].
    */
   fun containsWordOrPhrase(normalizedHaystack: String, normalizedPhrase: String): Boolean {
     if (normalizedPhrase.isBlank() || normalizedHaystack.isBlank()) return false
     if (normalizedHaystack == normalizedPhrase) return true
-    // Quick rejection: if no alphanumeric char overlap or single multi-char token isn't even a substring, return false immediately
-    if (!normalizedPhrase.contains(' ') && !normalizedPhrase.any { it.isDigit() }) {
-      if (!normalizedHaystack.contains(normalizedPhrase)) return false
+    val phraseHasSpace = normalizedPhrase.contains(' ')
+    val phraseHasDigit = hasDigitChar(normalizedPhrase)
+    val isSingleArabicWord =
+      !phraseHasSpace &&
+        normalizedPhrase[0].code in 0x0600..0x06FF
+
+    // Zero-allocation exact word-boundary check for single pure-letter words (covers majority of calls)
+    if (!phraseHasSpace && !phraseHasDigit) {
+      if (normalizedPhrase.length >= 2 || normalizedPhrase == "i") {
+        if (containsSingleWordOnAlphaDigitBoundary(normalizedHaystack, normalizedPhrase)) {
+          return true
+        }
+        if (!isSingleArabicWord) return false
+      } else {
+        return false
+      }
     }
-    val paddedHaystack = " ${splitNormalizedWords(normalizedHaystack).joinToString(" ")} "
-    val phraseWords = splitNormalizedWords(normalizedPhrase).joinToString(" ")
-    if (phraseWords.isBlank()) return false
-    if (paddedHaystack.contains(" $phraseWords ")) return true
-    // Also check raw normalized padded boundaries for Arabic prefixes/glued forms of >= 4 chars
-    if (normalizedPhrase.length >= 4 && " $normalizedHaystack ".contains(" $normalizedPhrase ")) {
+
+    val paddedHaystack = joinSplitWords(normalizedHaystack, padded = true)
+    if (paddedHaystack.isEmpty()) return false
+    val paddedPhrase = joinSplitWords(normalizedPhrase, padded = true)
+    if (paddedPhrase.isEmpty()) return false
+    if (paddedHaystack.contains(paddedPhrase)) return true
+    if (isSingleArabicWord && matchesArabicProcliticInPhraseWords(paddedHaystack, normalizedPhrase)) {
       return true
+    }
+    if (normalizedPhrase.length >= 4) {
+      if (containsRawBoundedPhrase(normalizedHaystack, normalizedPhrase)) return true
+    }
+    return false
+  }
+
+  /**
+   * Zero-allocation variant using precomputed padded word strings and token set from [NormalizedBookIndex].
+   */
+  fun containsWordOrPhrasePrecomputed(
+    normalizedHaystack: String,
+    paddedHaystackWords: String,
+    haystackWords: Set<String>?,
+    normalizedPhrase: String,
+    paddedPhraseWords: String,
+    isSingleArabicWord: Boolean,
+  ): Boolean {
+    if (normalizedPhrase.isEmpty() || normalizedHaystack.isEmpty() || paddedHaystackWords.isEmpty()) return false
+    if (normalizedHaystack == normalizedPhrase) return true
+    if (paddedPhraseWords.isEmpty()) return false
+    if (paddedHaystackWords.contains(paddedPhraseWords)) return true
+    if (isSingleArabicWord) {
+      if (haystackWords != null) {
+        if (matchesArabicProcliticInPhrase(haystackWords, normalizedPhrase)) return true
+      } else if (matchesArabicProcliticInPhraseWords(paddedHaystackWords, normalizedPhrase)) {
+        return true
+      }
+    }
+    if (normalizedPhrase.length >= 4 && containsRawBoundedPhrase(normalizedHaystack, normalizedPhrase)) {
+      return true
+    }
+    return false
+  }
+
+  private fun containsRawBoundedPhrase(haystack: String, phrase: String): Boolean {
+    val hLen = haystack.length
+    val pLen = phrase.length
+    if (pLen > hLen) return false
+    var fromIndex = 0
+    while (fromIndex <= hLen - pLen) {
+      val idx = haystack.indexOf(phrase, fromIndex)
+      if (idx < 0) return false
+      val beforeOk = idx == 0 || haystack[idx - 1] == ' '
+      val afterIdx = idx + pLen
+      val afterOk = afterIdx == hLen || haystack[afterIdx] == ' '
+      if (beforeOk && afterOk) return true
+      fromIndex = idx + 1
+    }
+    return false
+  }
+
+  private fun matchesArabicProcliticInPhraseWords(paddedHaystack: String, token: String): Boolean {
+    if (token.isEmpty()) return false
+    if (token.length >= 5 && token.startsWith("ال")) {
+      val stem = token.substring(2)
+      return paddedHaystack.contains(" وال$stem ") ||
+        paddedHaystack.contains(" بال$stem ") ||
+        paddedHaystack.contains(" كال$stem ") ||
+        paddedHaystack.contains(" فال$stem ") ||
+        paddedHaystack.contains(" لل$stem ")
+    }
+    if (token.length >= 3 && !token.startsWith("ال") && token !in GENERIC_ACADEMIC_WORDS) {
+      if (paddedHaystack.contains(" وال$token ") ||
+        paddedHaystack.contains(" بال$token ") ||
+        paddedHaystack.contains(" كال$token ") ||
+        paddedHaystack.contains(" فال$token ") ||
+        paddedHaystack.contains(" لل$token ")
+      ) {
+        return true
+      }
+    }
+    for (prefix in ARABIC_PROCLITIC_PREFIXES) {
+      if (token.startsWith(prefix) && token.length - prefix.length >= 3) {
+        val stem = token.substring(prefix.length)
+        if (paddedHaystack.contains(" ال$stem ") ||
+          (stem !in GENERIC_ACADEMIC_WORDS && paddedHaystack.contains(" $stem "))
+        ) {
+          return true
+        }
+      }
+    }
+    return false
+  }
+
+  private fun matchesArabicProcliticInPhrase(haystackWords: Set<String>, token: String): Boolean {
+    if (token.isEmpty()) return false
+    if (token in haystackWords) return true
+    val firstChar = token[0]
+    if (firstChar.code !in 0x0600..0x06FF) return false
+    if (token.length >= 5 && token.startsWith("ال")) {
+      val stem = token.removePrefix("ال")
+      return "وال$stem" in haystackWords ||
+        "بال$stem" in haystackWords ||
+        "كال$stem" in haystackWords ||
+        "فال$stem" in haystackWords ||
+        "لل$stem" in haystackWords
+    }
+    if (token.length >= 3 && !token.startsWith("ال") && token !in GENERIC_ACADEMIC_WORDS) {
+      if ("وال$token" in haystackWords ||
+        "بال$token" in haystackWords ||
+        "كال$token" in haystackWords ||
+        "فال$token" in haystackWords ||
+        "لل$token" in haystackWords
+      ) {
+        return true
+      }
+    }
+    for (prefix in ARABIC_PROCLITIC_PREFIXES) {
+      if (token.startsWith(prefix) && token.length - prefix.length >= 3) {
+        val stem = token.substring(prefix.length)
+        if ("ال$stem" in haystackWords || (stem !in GENERIC_ACADEMIC_WORDS && stem in haystackWords)) {
+          return true
+        }
+      }
+    }
+    return false
+  }
+
+  private fun matchesArabicProcliticInSet(haystackWords: Set<String>, token: String): Boolean {
+    if (token.isEmpty()) return false
+    if (token in haystackWords) return true
+    val firstChar = token[0]
+    if (firstChar.code !in 0x0600..0x06FF) return false
+    if (token.length >= 3 && !token.startsWith("ال")) {
+      if ("ال$token" in haystackWords ||
+        "وال$token" in haystackWords ||
+        "بال$token" in haystackWords ||
+        "كال$token" in haystackWords ||
+        "فال$token" in haystackWords ||
+        "لل$token" in haystackWords
+      ) {
+        return true
+      }
+    }
+    if (token.length >= 5 && token.startsWith("ال")) {
+      val stem = token.removePrefix("ال")
+      if (stem in haystackWords ||
+        "وال$stem" in haystackWords ||
+        "بال$stem" in haystackWords ||
+        "كال$stem" in haystackWords ||
+        "فال$stem" in haystackWords ||
+        "لل$stem" in haystackWords
+      ) {
+        return true
+      }
+    }
+    for (prefix in ARABIC_PROCLITIC_PREFIXES) {
+      if (token.startsWith(prefix) && token.length - prefix.length >= 3) {
+        val stem = token.substring(prefix.length)
+        if (stem in haystackWords || "ال$stem" in haystackWords) {
+          return true
+        }
+      }
     }
     return false
   }
@@ -227,15 +472,15 @@ object SearchTextNormalizer {
   fun containsWordInSet(haystackWords: Set<String>, normalizedHaystack: String, token: String): Boolean {
     if (token.isBlank()) return false
     if (token in haystackWords) return true
-    // Handle Arabic definite article "ال" prefix smoothly (e.g., "برمجه" vs "البرمجه")
-    if (token.length >= 3 && !token.startsWith("ال") && "ال$token" in haystackWords) return true
-    if (token.length >= 5 && token.startsWith("ال") && token.removePrefix("ال") in haystackWords) return true
+    if (matchesArabicProcliticInSet(haystackWords, token)) return true
     // Safe stem/prefix match only on word boundaries for >= 5 chars (e.g., "algorithm" matches "algorithms")
     if (token.length >= 5 && haystackWords.any { w -> w.startsWith(token) || (w.length >= 5 && token.startsWith(w)) }) {
       return true
     }
-    return token.length >= 5 && containsWordOrPhrase(normalizedHaystack, token)
+    return token.length >= 5 && normalizedHaystack.contains(token) && " $normalizedHaystack ".contains(" $token ")
   }
+
+  private val ARABIC_PROCLITIC_PREFIXES = listOf("وال", "بال", "كال", "فال", "لل")
 
   /**
    * Optimal string alignment (restricted Damerau-Levenshtein) edit distance supporting single-character

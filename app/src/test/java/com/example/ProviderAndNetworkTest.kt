@@ -442,6 +442,19 @@ class ProviderAndNetworkTest {
     override suspend fun countDownloadedBooksByFilePath(path: String) = 0
     override suspend fun countDownloadedBooksByCoverUrl(coverUrl: String) = 0
 
+    override fun observeAllDownloadedFormats() = flowOf(emptyList<com.example.data.local.DownloadedBookFormatEntity>())
+    override suspend fun getAllDownloadedFormatsOnce() = emptyList<com.example.data.local.DownloadedBookFormatEntity>()
+    override fun observeDownloadedFormatsForBook(bookId: String) = flowOf(emptyList<com.example.data.local.DownloadedBookFormatEntity>())
+    override suspend fun getDownloadedFormatsForBook(bookId: String) = emptyList<com.example.data.local.DownloadedBookFormatEntity>()
+    override suspend fun getDownloadedFormat(bookId: String, format: String): com.example.data.local.DownloadedBookFormatEntity? = null
+    override suspend fun getDownloadedFormatByHash(fileHash: String): com.example.data.local.DownloadedBookFormatEntity? = null
+    override suspend fun getDownloadedFormatBySourceUrl(sourceUrl: String): com.example.data.local.DownloadedBookFormatEntity? = null
+    override suspend fun upsertDownloadedFormat(entry: com.example.data.local.DownloadedBookFormatEntity) = Unit
+    override suspend fun updateFormatReadingProgress(bookId: String, format: String, chapterIndex: Int, scrollOffset: Int, pdfPage: Int, totalCount: Int, progress: Float, lastReadAt: Long, isRtl: Boolean) = Unit
+    override suspend fun deleteDownloadedFormat(bookId: String, format: String) = Unit
+    override suspend fun deleteAllFormatsForBook(bookId: String) = Unit
+    override suspend fun countDownloadedFormatsByFilePath(path: String) = 0
+
     override fun observeFavorites() = flowOf(emptyList<com.example.data.local.FavoriteBookEntity>())
     override suspend fun getFavoritesOnce() = emptyList<com.example.data.local.FavoriteBookEntity>()
     override suspend fun upsertFavorite(favorite: com.example.data.local.FavoriteBookEntity) = Unit
@@ -507,7 +520,9 @@ class ProviderAndNetworkTest {
     override suspend fun clearDismissedRecommendations() = Unit
 
     override fun observeCachedBooks() = flowOf(emptyList<com.example.data.local.CachedBookEntity>())
+    override fun observeCachedBookCountMeta() = flowOf(emptyList<com.example.data.local.CachedBookCountMeta>())
     override suspend fun getCachedBooksOnce() = emptyList<com.example.data.local.CachedBookEntity>()
+    override suspend fun getCachedBook(bookId: String): com.example.data.local.CachedBookEntity? = null
     override suspend fun searchCachedBooks(norm: String) = emptyList<com.example.data.local.CachedBookEntity>()
     override suspend fun upsertCachedBooks(entries: List<com.example.data.local.CachedBookEntity>) = Unit
     override suspend fun pruneCachedBooksToLimit(maxRows: Int) = Unit

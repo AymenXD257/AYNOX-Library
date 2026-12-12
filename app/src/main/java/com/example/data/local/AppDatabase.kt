@@ -30,8 +30,9 @@ import androidx.sqlite.db.SupportSQLiteDatabase
     SyncPendingOpEntity::class,
     CachedTranslationEntity::class,
     LocalAiModelEntity::class,
+    DownloadedBookFormatEntity::class,
   ],
-  version = 10,
+  version = 11,
   exportSchema = false,
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -405,6 +406,54 @@ abstract class AppDatabase : RoomDatabase() {
         }
       }
 
+    val MIGRATION_10_11 =
+      object : Migration(10, 11) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+          db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS downloaded_book_formats (
+              bookId TEXT NOT NULL,
+              format TEXT NOT NULL,
+              localFilePath TEXT NOT NULL,
+              fileSizeBytes INTEGER NOT NULL,
+              fileHash TEXT,
+              sourceUrl TEXT,
+              downloadedAt INTEGER NOT NULL,
+              lastReadAt INTEGER NOT NULL,
+              currentChapterIndex INTEGER NOT NULL,
+              currentScrollOffset INTEGER NOT NULL,
+              currentPdfPage INTEGER NOT NULL,
+              totalChaptersOrPages INTEGER NOT NULL,
+              progressPercent REAL NOT NULL,
+              isRtl INTEGER NOT NULL,
+              isImported INTEGER NOT NULL,
+              isDrmProtected INTEGER NOT NULL,
+              PRIMARY KEY(bookId, format)
+            )
+            """.trimIndent(),
+          )
+          db.execSQL("CREATE INDEX IF NOT EXISTS index_downloaded_book_formats_bookId ON downloaded_book_formats(bookId)")
+          db.execSQL("CREATE INDEX IF NOT EXISTS index_downloaded_book_formats_localFilePath ON downloaded_book_formats(localFilePath)")
+          db.execSQL("CREATE INDEX IF NOT EXISTS index_downloaded_book_formats_fileHash ON downloaded_book_formats(fileHash)")
+          db.execSQL("CREATE INDEX IF NOT EXISTS index_downloaded_book_formats_sourceUrl ON downloaded_book_formats(sourceUrl)")
+          db.execSQL(
+            """
+            INSERT OR IGNORE INTO downloaded_book_formats (
+              bookId, format, localFilePath, fileSizeBytes, fileHash, sourceUrl,
+              downloadedAt, lastReadAt, currentChapterIndex, currentScrollOffset,
+              currentPdfPage, totalChaptersOrPages, progressPercent, isRtl, isImported, isDrmProtected
+            )
+            SELECT
+              bookId, UPPER(TRIM(format)), localFilePath, fileSizeBytes, fileHash, sourceUrl,
+              downloadedAt, lastReadAt, currentChapterIndex, currentScrollOffset,
+              currentPdfPage, totalChaptersOrPages, progressPercent, isRtl, isImported, isDrmProtected
+            FROM downloaded_books
+            WHERE localFilePath != ''
+            """.trimIndent(),
+          )
+        }
+      }
+
     @Volatile private var instance: AppDatabase? = null
 
     fun create(context: Context): AppDatabase =
@@ -420,6 +469,7 @@ abstract class AppDatabase : RoomDatabase() {
             MIGRATION_7_8,
             MIGRATION_8_9,
             MIGRATION_9_10,
+            MIGRATION_10_11,
           )
           .build()
           .also { instance = it }

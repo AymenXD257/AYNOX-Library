@@ -44,7 +44,8 @@ android {
   buildTypes {
     release {
       isCrunchPngs = false
-      isMinifyEnabled = false
+      isMinifyEnabled = true
+      isShrinkResources = true
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
       // Do not remove or modify this signingConfig assignment. It is necessary for Android apps in
       // AI Studio.
@@ -69,6 +70,9 @@ android {
     includeInApk = false
     includeInBundle = true
   }
+  androidResources {
+    localeFilters += listOf("en", "ar", "fr")
+  }
   packaging {
     jniLibs {
       useLegacyPackaging = true
@@ -78,6 +82,13 @@ android {
         "org/bouncycastle/pqc/**",
         "META-INF/INDEX.LIST",
         "META-INF/DEPENDENCIES",
+        "META-INF/LICENSE*",
+        "META-INF/NOTICE*",
+        "META-INF/*.version",
+        "META-INF/androidx/**/LICENSE.txt",
+        "META-INF/{AL2.0,LGPL2.1}",
+        "kotlin-tooling-metadata.json",
+        "google/**/*.proto",
       )
     }
   }
@@ -98,6 +109,7 @@ googleServices { missingGoogleServicesStrategy = MissingGoogleServicesStrategy.W
 dependencies {
   implementation(platform(libs.androidx.compose.bom))
   implementation(platform(libs.firebase.bom))
+  implementation(platform(libs.kotlinx.coroutines.bom))
   // implementation(libs.accompanist.permissions)
   implementation(libs.androidx.activity.compose)
   // implementation(libs.androidx.camera.camera2)
@@ -119,6 +131,7 @@ dependencies {
   implementation(libs.androidx.room.ktx)
   implementation(libs.androidx.room.runtime)
   implementation(libs.coil.compose)
+  implementation(libs.coil.svg)
   // implementation(libs.converter.moshi)
   implementation(libs.firebase.ai)
   implementation(libs.firebase.firestore)
@@ -133,11 +146,12 @@ dependencies {
   debugImplementation(libs.firebase.appcheck.debug)
   implementation(libs.kotlinx.coroutines.android)
   implementation(libs.kotlinx.coroutines.core)
-  implementation(libs.logging.interceptor)
+  // implementation(libs.logging.interceptor)
   implementation(libs.moshi.kotlin)
   implementation(libs.okhttp)
   // implementation(libs.play.services.location)
   // implementation(libs.retrofit)
+  testImplementation(platform(libs.kotlinx.coroutines.bom))
   testImplementation(libs.androidx.compose.ui.test.junit4)
   testImplementation(libs.androidx.core)
   testImplementation(libs.androidx.junit)
@@ -171,3 +185,4 @@ tasks.withType<Test> {
     events("passed", "failed", "skipped")
   }
 }
+

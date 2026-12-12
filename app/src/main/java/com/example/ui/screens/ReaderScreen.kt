@@ -137,6 +137,7 @@ import com.example.data.repository.PassageAiMode
 import com.example.reader.BookPaginationHelper
 import com.example.reader.BookPrintManager
 import com.example.reader.BookPrintManager.toPrintableRequest
+import com.example.reader.MathFormulaRenderer
 import com.example.reader.PrintLaunchResult
 import com.example.reader.ReaderPageSlice
 import com.example.reader.ReaderParagraph
@@ -156,7 +157,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun ReaderScreen(
   viewModel: ReaderViewModel,
@@ -194,17 +195,22 @@ fun ReaderScreen(
   var activeParagraphDialog by remember { mutableStateOf<Pair<ReaderParagraph, HighlightEntity?>?>(null) }
   var showPdfHighlightDialog by remember { mutableStateOf(false) }
   var showTextZoomControls by remember { mutableStateOf(false) }
-  var pagedViewportWidthDp by remember { mutableFloatStateOf(360f) }
-  var pagedViewportHeightDp by remember { mutableFloatStateOf(560f) }
-  var pendingPanDelta by remember { mutableStateOf(Offset.Zero) }
-  var panRequestSeq by remember { mutableIntStateOf(0) }
-  val pdfScale = uiState.pdfZoomScale
-
   val strings = LocalAynoxStrings.current
   val snackbarHostState = remember { SnackbarHostState() }
   val scope = rememberCoroutineScope()
   val context = LocalContext.current
   val clipboardManager = LocalClipboardManager.current
+  val initMetrics = context.resources.displayMetrics
+  var pagedViewportWidthDp by remember {
+    mutableFloatStateOf((initMetrics.widthPixels / initMetrics.density.coerceAtLeast(1f)).coerceIn(300f, 900f))
+  }
+  var pagedViewportHeightDp by remember {
+    mutableFloatStateOf(((initMetrics.heightPixels / initMetrics.density.coerceAtLeast(1f)) - 140f).coerceIn(360f, 1200f))
+  }
+  var hasMeasuredViewport by remember { mutableStateOf(false) }
+  var pendingPanDelta by remember { mutableStateOf(Offset.Zero) }
+  var panRequestSeq by remember { mutableIntStateOf(0) }
+  val pdfScale = uiState.pdfZoomScale
 
   val printablePdfLauncher =
     rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/pdf")) { uri ->
@@ -256,6 +262,10 @@ fun ReaderScreen(
 
   val doc = uiState.document
   val currentChapter = doc?.chapters?.getOrNull(uiState.currentChapterIndex)
+  val highlightsByChapter =
+    remember(highlights) {
+      highlights.groupBy { it.chapterIndex }.mapValues { (_, list) -> list.associateBy { it.paragraphIndex } }
+    }
   val isEffectiveRtl =
     when (settings.readingDirectionMode) {
       ReadingDirectionMode.RTL -> true
@@ -486,9 +496,9 @@ fun ReaderScreen(
                 val remaining = (total - 1 - uiState.currentPdfPage).coerceAtLeast(0)
                 val pct = (((uiState.currentPdfPage + 1).toFloat() / total) * 100).toInt()
                 // Accessible non-obstructive PDF Zoom Controls (+, -, %, Fit/Reset, Customize)
-                Row(
+                FlowRow(
                   modifier = Modifier.fillMaxWidth().testTag("reader_pdf_zoom_controls"),
-                  verticalAlignment = Alignment.CenterVertically,
+                  verticalArrangement = Arrangement.Center,
                   horizontalArrangement = Arrangement.Center,
                 ) {
                   IconButton(
@@ -504,7 +514,7 @@ fun ReaderScreen(
                     fontWeight = FontWeight.Bold,
                     maxLines = 1,
                     softWrap = false,
-                    modifier = Modifier.padding(horizontal = 8.dp).testTag("reader_pdf_zoom_label"),
+                    modifier = Modifier.align(Alignment.CenterVertically).padding(horizontal = 8.dp).testTag("reader_pdf_zoom_label"),
                   )
                   IconButton(
                     onClick = { viewModel.zoomPdfIn() },
@@ -802,8 +812,17 @@ fun ReaderScreen(
       contentAlignment = Alignment.Center,
     ) {
       SideEffect {
-        pagedViewportWidthDp = maxWidth.value
-        pagedViewportHeightDp = maxHeight.value
+        val w = maxWidth.value
+        val h = maxHeight.value
+        if (!hasMeasuredViewport ||
+          kotlin.math.abs(w - pagedViewportWidthDp) > 24f ||
+          kotlin.math.abs(h - pagedViewportHeightDp) > 120f
+        ) {
+          pagedViewportWidthDp = w
+          pagedViewportHeightDp = h
+          hasMeasuredViewport = true
+          viewModel.updateTextViewportDp(w, h)
+        }
       }
       val isWideBilingual = maxWidth >= 540.dp
       val viewportWidthPx = with(density) { maxWidth.roundToPx() }
@@ -900,8 +919,7 @@ fun ReaderScreen(
                 modifier = Modifier.fillMaxSize().widthIn(max = 820.dp).testTag("reader_page_curl_box"),
               ) { pageIdx ->
                 val slice = slices[pageIdx.coerceIn(0, slices.lastIndex)]
-                val sliceHighlights =
-                  highlights.filter { it.chapterIndex == slice.chapterIndex }.associateBy { it.paragraphIndex }
+                val sliceHighlights = highlightsByChapter[slice.chapterIndex].orEmpty()
                 Surface(color = readerBg, modifier = Modifier.fillMaxSize()) {
                   SelectionContainer {
                     Column(
@@ -955,8 +973,7 @@ fun ReaderScreen(
                 modifier = Modifier.fillMaxSize().widthIn(max = 820.dp).testTag("reader_horizontal_pager"),
               ) { pageIdx ->
                 val slice = slices[pageIdx]
-                val sliceHighlights =
-                  highlights.filter { it.chapterIndex == slice.chapterIndex }.associateBy { it.paragraphIndex }
+                val sliceHighlights = highlightsByChapter[slice.chapterIndex].orEmpty()
                 SelectionContainer {
                   Column(
                     modifier =
@@ -1004,8 +1021,7 @@ fun ReaderScreen(
               }
             } else if (currentChapter != null) {
               val listState = rememberLazyListState()
-              val chapterHighlights =
-                highlights.filter { it.chapterIndex == currentChapter.index }.associateBy { it.paragraphIndex }
+              val chapterHighlights = highlightsByChapter[currentChapter.index].orEmpty()
 
               LaunchedEffect(uiState.currentChapterIndex, uiState.scrollToParagraphIndex) {
                 val targetIdx = uiState.scrollToParagraphIndex
@@ -1476,6 +1492,26 @@ private fun ReaderParagraphBlock(
         translationDisplayMode == TranslationDisplayMode.BILINGUAL ||
         translationVisibilityMode == TranslationVisibilityMode.TRANSLATED_ONLY)
 
+  val hasMath = remember(paragraph.text) { MathFormulaRenderer.containsMath(paragraph.text) }
+  val mathDisplayBg =
+    if (hasMath) MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.55f) else Color.Transparent
+  val mathTint = textColor
+  val formattedMathText =
+    remember(paragraph.text, baseFontSizeSp, mathTint, mathDisplayBg, hasMath) {
+      if (!hasMath) null
+      else {
+        MathFormulaRenderer.formatToAnnotatedString(
+          text = paragraph.text,
+          baseFontSizeSp = baseFontSizeSp,
+          mathTextColor = mathTint,
+          displayBgColor = mathDisplayBg,
+        )
+      }
+    }
+  val effectiveAlign =
+    if (hasMath && MathFormulaRenderer.isStandaloneDisplayFormula(paragraph.text)) TextAlign.Center
+    else textAlign
+
   Column(
     modifier =
       Modifier
@@ -1493,17 +1529,31 @@ private fun ReaderParagraphBlock(
         CompositionLocalProvider(
           LocalLayoutDirection provides if (paraRtl) LayoutDirection.Rtl else LayoutDirection.Ltr,
         ) {
-          Text(
-            text = paragraph.text,
-            color = textColor,
-            fontFamily = if (paraRtl) CairoArabicFamily else chosenFont,
-            fontSize = fontSize,
-            lineHeight = lineHeight,
-            textAlign = textAlign,
-            fontWeight = if (paragraph.isHeading) FontWeight.Bold else FontWeight.Normal,
-            fontStyle = if (paragraph.isQuote) FontStyle.Italic else FontStyle.Normal,
-            modifier = Modifier.weight(1f),
-          )
+          if (formattedMathText != null) {
+            Text(
+              text = formattedMathText,
+              color = textColor,
+              fontFamily = if (paraRtl) CairoArabicFamily else chosenFont,
+              fontSize = fontSize,
+              lineHeight = lineHeight,
+              textAlign = effectiveAlign,
+              fontWeight = if (paragraph.isHeading) FontWeight.Bold else FontWeight.Normal,
+              fontStyle = if (paragraph.isQuote) FontStyle.Italic else FontStyle.Normal,
+              modifier = Modifier.weight(1f),
+            )
+          } else {
+            Text(
+              text = paragraph.text,
+              color = textColor,
+              fontFamily = if (paraRtl) CairoArabicFamily else chosenFont,
+              fontSize = fontSize,
+              lineHeight = lineHeight,
+              textAlign = textAlign,
+              fontWeight = if (paragraph.isHeading) FontWeight.Bold else FontWeight.Normal,
+              fontStyle = if (paragraph.isQuote) FontStyle.Italic else FontStyle.Normal,
+              modifier = Modifier.weight(1f),
+            )
+          }
         }
         VerticalDivider(color = readerFg.copy(alpha = 0.16f))
         TranslatedParagraphCard(
@@ -1520,17 +1570,31 @@ private fun ReaderParagraphBlock(
         CompositionLocalProvider(
           LocalLayoutDirection provides if (paraRtl) LayoutDirection.Rtl else LayoutDirection.Ltr,
         ) {
-          Text(
-            text = paragraph.text,
-            color = textColor,
-            fontFamily = if (paraRtl) CairoArabicFamily else chosenFont,
-            fontSize = fontSize,
-            lineHeight = lineHeight,
-            textAlign = textAlign,
-            fontWeight = if (paragraph.isHeading) FontWeight.Bold else FontWeight.Normal,
-            fontStyle = if (paragraph.isQuote) FontStyle.Italic else FontStyle.Normal,
-            modifier = Modifier.fillMaxWidth(),
-          )
+          if (formattedMathText != null) {
+            Text(
+              text = formattedMathText,
+              color = textColor,
+              fontFamily = if (paraRtl) CairoArabicFamily else chosenFont,
+              fontSize = fontSize,
+              lineHeight = lineHeight,
+              textAlign = effectiveAlign,
+              fontWeight = if (paragraph.isHeading) FontWeight.Bold else FontWeight.Normal,
+              fontStyle = if (paragraph.isQuote) FontStyle.Italic else FontStyle.Normal,
+              modifier = Modifier.fillMaxWidth(),
+            )
+          } else {
+            Text(
+              text = paragraph.text,
+              color = textColor,
+              fontFamily = if (paraRtl) CairoArabicFamily else chosenFont,
+              fontSize = fontSize,
+              lineHeight = lineHeight,
+              textAlign = textAlign,
+              fontWeight = if (paragraph.isHeading) FontWeight.Bold else FontWeight.Normal,
+              fontStyle = if (paragraph.isQuote) FontStyle.Italic else FontStyle.Normal,
+              modifier = Modifier.fillMaxWidth(),
+            )
+          }
         }
       }
       if (cachedTranslation != null && showTranslated) {

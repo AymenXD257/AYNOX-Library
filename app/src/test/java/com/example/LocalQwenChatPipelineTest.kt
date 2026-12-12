@@ -14,6 +14,7 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
+import com.example.core.ai.local.LitertLmTemplateCompat
 import com.example.core.ai.local.LocalAiAssistantClient
 import com.example.core.ai.local.LocalAiChatEvent
 import com.example.core.ai.local.LocalAssistantMode
@@ -585,5 +586,318 @@ class LocalQwenChatPipelineTest {
     val container = (app as AynoxApplication).container
     val vm = AiAssistantViewModel(container)
     assertEquals(AiWorkspaceTab.DISCOVERY, vm.activeTab.value)
+  }
+
+  @Test
+  fun `LiteRT-LM 0_17_1 and kotlinx-coroutines 1_11_0 binary ABI includes SendChannel close_default and NativeLibraryLoader`() {
+    val sendChannelClass = Class.forName("kotlinx.coroutines.channels.SendChannel")
+    val closeDefault =
+      sendChannelClass.getMethod(
+        "close\$default",
+        sendChannelClass,
+        Throwable::class.java,
+        Int::class.javaPrimitiveType,
+        Any::class.java,
+      )
+    assertTrue(
+      "SendChannel.close\$default must be static and return boolean",
+      java.lang.reflect.Modifier.isStatic(closeDefault.modifiers) &&
+        closeDefault.returnType == Boolean::class.javaPrimitiveType,
+    )
+
+    val loaderClass = Class.forName("com.google.ai.edge.litertlm.NativeLibraryLoader")
+    val nativeCheckLoaded = loaderClass.getDeclaredMethod("nativeCheckLoaded")
+    assertTrue(
+      "NativeLibraryLoader.nativeCheckLoaded must be declared",
+      java.lang.reflect.Modifier.isNative(nativeCheckLoaded.modifiers),
+    )
+
+    assertNotNull(Class.forName("com.google.ai.edge.litertlm.Conversation"))
+    assertNotNull(Class.forName("com.google.ai.edge.litertlm.ThinkingConfig"))
+  }
+
+  @Test
+  fun `ThinkingTagStreamFilter strips split im_end control tokens across chunks and trims leading newlines after think`() {
+    val filter = ThinkingTagStreamFilter()
+    val chunks = listOf("<think>\n\n</thi", "nk>\n\n", "Hello! How can I ", "help you today?<|im_", "end|>")
+    val deltas = mutableListOf<String>()
+    val visible = StringBuilder()
+
+    chunks.forEach { part ->
+      val step = filter.push(part)
+      if (step.visibleDelta.isNotEmpty()) {
+        deltas.add(step.visibleDelta)
+        visible.append(step.visibleDelta)
+      }
+    }
+    val tail = filter.flush()
+    if (tail.visibleDelta.isNotEmpty()) {
+      deltas.add(tail.visibleDelta)
+      visible.append(tail.visibleDelta)
+    }
+
+    assertEquals("Hello! How can I help you today?", visible.toString())
+    assertTrue("No intermediate delta may leak partial control token fragments", deltas.none { it.contains("|im_") || it.contains("<|") })
+    assertFalse("Visible answer must not start with blank lines", visible.toString().startsWith("\n"))
+  }
+
+  @Test
+  fun `LocalLlmEngine applies Qwen3 non-thinking (0_7, 0_8, 20) and thinking (0_6, 0_95, 20) sampling baselines`() = runBlocking {
+    val tmpDir = File(context.cacheDir, "qwen_sampling_${System.currentTimeMillis()}").apply { mkdirs() }
+    val modelFile = File(tmpDir, "Qwen3-0.6B_dynamic_wi4b32_afp32.litertlm").apply { writeBytes(ByteArray(1024) { 5 }) }
+    val requests = mutableListOf<LocalConversationRequest>()
+
+    val factory =
+      object : LocalLlmBackendFactory {
+        override fun createEngine(modelPath: String, maxNumTokens: Int, cacheDir: String): LocalLlmEngineHandle =
+          object : LocalLlmEngineHandle {
+            override fun initialize() = Unit
+
+            override fun createConversation(request: LocalConversationRequest): LocalLlmConversationHandle {
+              requests.add(request)
+              return object : LocalLlmConversationHandle {
+                override fun isAlive(): Boolean = false
+                override fun cancelProcess() = Unit
+                override fun sendMessageStream(userMessage: String): Flow<LocalLlmChunk> =
+                  flow {
+                    if (request.enableThinking) {
+                      emit(LocalLlmChunk(text = "<think>step</think>Thoughtful answer."))
+                    } else {
+                      emit(LocalLlmChunk(text = "Direct answer."))
+                    }
+                  }
+
+                override fun close() = Unit
+              }
+            }
+
+            override fun close() = Unit
+          }
+      }
+
+    val engine = LocalLlmEngine(context, factory)
+    try {
+      val nonThinkingDone =
+        engine.streamCompletion(
+          modelId = "qwen3_0_6b_int4",
+          modelName = "Qwen3 0.6B",
+          modelPath = modelFile.absolutePath,
+          minRamMb = 1024,
+          systemInstruction = LocalAiAssistantClient.AYNOX_BASE_SYSTEM_PROMPT,
+          userPrompt = "hi",
+          sessionKey = "non_think",
+          enableThinking = false,
+        ).toList().filterIsInstance<LocalLlmStreamEvent.Completed>().single()
+
+      assertEquals("Direct answer.", nonThinkingDone.fullText)
+      assertEquals(0.7, requests[0].temperature, 0.0001)
+      assertEquals(0.8, requests[0].topP, 0.0001)
+      assertEquals(20, requests[0].topK)
+      assertFalse(requests[0].enableThinking)
+
+      val thinkingDone =
+        engine.streamCompletion(
+          modelId = "qwen3_0_6b_int4",
+          modelName = "Qwen3 0.6B",
+          modelPath = modelFile.absolutePath,
+          minRamMb = 1024,
+          systemInstruction = LocalAiAssistantClient.AYNOX_BASE_SYSTEM_PROMPT,
+          userPrompt = "explain basic algebra",
+          sessionKey = "think",
+          enableThinking = true,
+        ).toList().filterIsInstance<LocalLlmStreamEvent.Completed>().single()
+
+      assertEquals("Thoughtful answer.", thinkingDone.fullText)
+      assertEquals(0.6, requests[1].temperature, 0.0001)
+      assertEquals(0.95, requests[1].topP, 0.0001)
+      assertEquals(20, requests[1].topK)
+      assertTrue(requests[1].enableThinking)
+    } finally {
+      engine.close()
+      tmpDir.deleteRecursively()
+    }
+  }
+
+  @Test
+  fun `LocalAiAssistantClient uses friendly direct system prompt without uncertainty apology triggers across EN AR FR prompts`() = runBlocking {
+    val db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java).allowMainThreadQueries().build()
+    val tmpDir = File(context.filesDir, "qwen_prompts_${System.currentTimeMillis()}").apply { mkdirs() }
+    val modelFile = File(tmpDir, "Qwen3-0.6B_dynamic_wi4b32_afp32.litertlm").apply { writeBytes(ByteArray(1024) { 9 }) }
+    val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    val capturedRequests = mutableListOf<LocalConversationRequest>()
+    val capturedPrompts = mutableListOf<String>()
+
+    val fakeFactory =
+      object : LocalLlmBackendFactory {
+        override fun createEngine(modelPath: String, maxNumTokens: Int, cacheDir: String): LocalLlmEngineHandle =
+          object : LocalLlmEngineHandle {
+            override fun initialize() = Unit
+
+            override fun createConversation(request: LocalConversationRequest): LocalLlmConversationHandle {
+              capturedRequests.add(request)
+              return object : LocalLlmConversationHandle {
+                override fun isAlive(): Boolean = false
+                override fun cancelProcess() = Unit
+                override fun sendMessageStream(userMessage: String): Flow<LocalLlmChunk> =
+                  flow {
+                    capturedPrompts.add(userMessage)
+                    val reply =
+                      when {
+                        userMessage.equals("hi", ignoreCase = true) ->
+                          "Hi there! How can I help you today?"
+                        userMessage.contains("who are you", ignoreCase = true) ->
+                          "I'm AYNOX AI, your offline multilingual assistant."
+                        userMessage.equals("help me", ignoreCase = true) ->
+                          "Sure—tell me what topic or question you'd like help with, like math, studying, or a book."
+                        userMessage.contains("algebra", ignoreCase = true) ->
+                          "Basic algebra uses letters like x for unknown numbers, for example 2x + 3 = 7 means x = 2."
+                        userMessage.any { it in '\u0600'..'\u06FF' } ->
+                          "المعادلة من الدرجة الأولى تكون على الشكل ax + b = 0، مثل 2x + 4 = 0 وحلها x = -2."
+                        userMessage.contains("premier degré", ignoreCase = true) ->
+                          "Une équation du premier degré s'écrit ax + b = 0, par exemple 2x - 8 = 0 donne x = 4."
+                        else ->
+                          "Follow-up response with ${request.initialMessages.size} prior turns."
+                      }
+                    emit(LocalLlmChunk(text = "<think>\n\n</think>\n\n$reply<|im_end|>"))
+                  }
+
+                override fun close() = Unit
+              }
+            }
+
+            override fun close() = Unit
+          }
+      }
+
+    try {
+      val manager =
+        LocalModelDownloadManager(
+          context = context,
+          client = NetworkModule.createOkHttpClient(),
+          libraryDao = db.libraryDao(),
+          preferencesStore = PreferencesStore(context),
+          scope = scope,
+          storageDirOverride = tmpDir,
+        )
+      val entity =
+        LocalAiModelEntity(
+          modelId = "qwen3_0_6b_int4",
+          displayName = "Qwen3 0.6B (Fast Compact)",
+          fileName = modelFile.name,
+          filePath = modelFile.absolutePath,
+          fileSizeBytes = modelFile.length(),
+          sha256 = "dummy",
+          quantization = "INT4 Dynamic",
+          minRamMb = 1024,
+          languagesCsv = "en,ar,fr",
+          isSelected = true,
+        )
+      db.libraryDao().upsertLocalAiModel(entity)
+
+      val engine = LocalLlmEngine(context, fakeFactory)
+      val client = LocalAiAssistantClient(manager, engine)
+
+      val sysPrompt = client.buildChatSystemInstruction(entity, LocalAssistantMode.GENERAL_OFFLINE, "")
+      assertEquals(LocalAiAssistantClient.AYNOX_BASE_SYSTEM_PROMPT, sysPrompt)
+      assertFalse(sysPrompt.contains("not being able to assist you", ignoreCase = true))
+      assertFalse(sysPrompt.contains("key context is genuinely missing", ignoreCase = true))
+      assertFalse(sysPrompt.contains("inside AYNOX-Library", ignoreCase = true))
+
+      val scenarios =
+        listOf(
+          "hi",
+          "hello, who are you?",
+          "help me",
+          "explain basic algebra with an example",
+          "اشرح لي المعادلات من الدرجة الأولى",
+          "Explique les équations du premier degré.",
+        )
+
+      val history = mutableListOf<LocalChatTurn>()
+      for (prompt in scenarios) {
+        val completed =
+          client.streamLocalChatTurn(
+            userPrompt = prompt,
+            history = history.toList(),
+            mode = LocalAssistantMode.GENERAL_OFFLINE,
+          ).toList().filterIsInstance<LocalAiChatEvent.Completed>().single()
+        assertFalse(completed.fullText.contains("not being able to assist you", ignoreCase = true))
+        assertFalse(completed.fullText.contains("<think>"))
+        assertFalse(completed.fullText.contains("<|im_end|>"))
+        history.add(LocalChatTurn(isUser = true, text = prompt))
+        history.add(LocalChatTurn(isUser = false, text = completed.fullText))
+      }
+
+      val followUp =
+        client.streamLocalChatTurn(
+          userPrompt = "Can you verify that?",
+          history = history.toList(),
+          mode = LocalAssistantMode.GENERAL_OFFLINE,
+        ).toList().filterIsInstance<LocalAiChatEvent.Completed>().single()
+      assertTrue(followUp.fullText.contains("prior turns"))
+
+      assertTrue(capturedRequests.all { it.temperature == 0.7 && it.topP == 0.8 && it.topK == 20 && !it.enableThinking })
+      assertEquals(scenarios + "Can you verify that?", capturedPrompts)
+      engine.close()
+    } finally {
+      db.close()
+      tmpDir.deleteRecursively()
+    }
+  }
+
+  @Test
+  fun `LitertLmTemplateCompat patches Qwen3 0_18+ format_content macro for LiteRT-LM 0_17_1 string inputs without altering legacy models`() {
+    val qwen3MainTemplate =
+      """
+      {%- macro format_content(content) -%}
+          {%- for item in content -%}
+              {%- if item['type'] == 'text' -%}
+                  {{- item['text'] -}}
+              {%- elif item['type'] == 'tool_response' -%}
+                  {{- item['response'] | string -}}
+              {%- endif -%}
+          {%- endfor -%}
+      {%- endmacro -%}
+      {%- for message in messages -%}
+          {{- '<|im_start|>' + message['role'] + '\n' + format_content(message['content']) + '<|im_end|>\n' -}}
+      {%- endfor -%}
+      {%- if add_generation_prompt -%}
+          {{- '<|im_start|>assistant\n' -}}
+          {%- if not enable_thinking | default(true) -%}
+              {{- '<think>\n\n</think>\n\n' -}}
+          {%- endif -%}
+      {%- endif -%}
+      """.trimIndent()
+
+    val tplBytes = qwen3MainTemplate.toByteArray(Charsets.UTF_8)
+    val len = tplBytes.size
+    // Encode protobuf field #7 wire tag (0x3A) + 2-byte varint length + trailing protobuf byte 'B'
+    val varint = byteArrayOf(((len and 0x7F) or 0x80).toByte(), (len ushr 7).toByte())
+    val header = ByteArray(128) + byteArrayOf(0x3A) + varint + tplBytes + byteArrayOf('B'.code.toByte(), 0x08)
+
+    val extracted = LitertLmTemplateCompat.extractEmbeddedJinjaTemplate(header)
+    assertEquals(qwen3MainTemplate, extracted)
+
+    val patched = LitertLmTemplateCompat.resolveCompatiblePromptTemplateFromHeader(header)
+    assertNotNull(patched)
+    assertTrue(patched!!.contains("{%- if content is string -%}"))
+    assertTrue(patched.contains("{{- content -}}"))
+    assertTrue(patched.contains("{%- elif content is sequence -%}"))
+    assertTrue(patched.contains("enable_thinking"))
+    assertTrue(patched.contains("<think>\\n\\n</think>\\n\\n"))
+
+    // Legacy template already supporting `content is string` needs no override
+    val alreadyCompatible = header.copyOf().let {
+      val patchedHeader = ByteArray(16) + byteArrayOf(0x3A) +
+        byteArrayOf(((patched.length and 0x7F) or 0x80).toByte(), (patched.length ushr 7).toByte()) +
+        patched.toByteArray(Charsets.UTF_8)
+      patchedHeader
+    }
+    assertEquals(null, LitertLmTemplateCompat.resolveCompatiblePromptTemplateFromHeader(alreadyCompatible))
+
+    // Non-format_content templates (e.g. DeepSeek-R1) stay untouched
+    val deepSeekHeader = "<｜User｜>{{ message.content }}<｜Assistant｜>".toByteArray(Charsets.UTF_8)
+    assertEquals(null, LitertLmTemplateCompat.resolveCompatiblePromptTemplateFromHeader(deepSeekHeader))
   }
 }

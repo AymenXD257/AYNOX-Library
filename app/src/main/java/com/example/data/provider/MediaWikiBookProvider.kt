@@ -11,6 +11,7 @@ import com.example.core.model.ProviderStatusState
 import com.example.core.model.ProviderTier
 import com.example.core.model.SearchQuery
 import com.example.core.network.NetworkErrorMapper
+import com.example.core.network.executeCancellable
 import com.example.core.network.executeWithRetry
 import java.net.URLEncoder
 import kotlinx.coroutines.Dispatchers
@@ -117,66 +118,114 @@ class MediaWikiBookProvider(
     }
   }
 
-  private fun fetchWikiTexts(apiUrl: String, cleanQ: String, page: Int): List<BookItem> {
+  private suspend fun fetchWikiTexts(apiUrl: String, cleanQ: String, page: Int): List<BookItem> {
     val limit = 12
     val offset = ((page - 1).coerceAtLeast(0)) * limit
     val url =
       apiUrl.toHttpUrl().newBuilder()
         .addQueryParameter("action", "query")
-        .addQueryParameter("list", "search")
-        .addQueryParameter("srsearch", cleanQ)
-        .addQueryParameter("srnamespace", "0")
-        .addQueryParameter("srlimit", limit.toString())
-        .addQueryParameter("sroffset", offset.toString())
+        .addQueryParameter("generator", "search")
+        .addQueryParameter("gsrsearch", cleanQ)
+        .addQueryParameter("gsrnamespace", "0")
+        .addQueryParameter("gsrlimit", limit.toString())
+        .addQueryParameter("gsroffset", offset.toString())
+        .addQueryParameter("prop", "pageimages|extracts")
+        .addQueryParameter("piprop", "thumbnail")
+        .addQueryParameter("pithumbsize", "320")
+        .addQueryParameter("exintro", "1")
+        .addQueryParameter("explaintext", "1")
+        .addQueryParameter("exchars", "220")
+        .addQueryParameter("exlimit", "max")
         .addQueryParameter("format", "json")
         .build()
 
     val body =
-      client.newCall(Request.Builder().url(url).get().build()).execute().use { res ->
+      client.newCall(Request.Builder().url(url).get().build()).executeCancellable { res ->
         if (!res.isSuccessful) throw NetworkErrorMapper.fromHttpCode(res.code, descriptor.name)
         res.body?.string().orEmpty()
       }
-    val arr = JSONObject(body).optJSONObject("query")?.optJSONArray("search") ?: return emptyList()
+    val queryObj = JSONObject(body).optJSONObject("query") ?: return emptyList()
+    val pagesObj = queryObj.optJSONObject("pages")
     val out = mutableListOf<BookItem>()
+
+    if (pagesObj != null) {
+      val pageObjects = mutableListOf<JSONObject>()
+      val keys = pagesObj.keys()
+      while (keys.hasNext()) {
+        pagesObj.optJSONObject(keys.next())?.let { pageObjects += it }
+      }
+      pageObjects.sortBy { it.optInt("index", Int.MAX_VALUE) }
+      for (obj in pageObjects) {
+        val pageId = obj.optLong("pageid", 0L)
+        val title = obj.optString("title").trim()
+        if (title.isBlank()) continue
+        val snippet =
+          obj.optString("extract")
+            .ifBlank { obj.optString("snippet") }
+            .replace(Regex("<[^>]+>"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        val coverUrl =
+          com.example.core.network.CoverUrlHelper.normalizeCoverUrl(
+            obj.optJSONObject("thumbnail")?.optString("source"),
+          )
+        out += buildWikiBookItem(pageId, title, snippet, coverUrl)
+      }
+      return out
+    }
+
+    val arr = queryObj.optJSONArray("search") ?: return emptyList()
     for (i in 0 until arr.length()) {
       val item = arr.optJSONObject(i) ?: continue
       val pageId = item.optLong("pageid", i.toLong())
       val title = item.optString("title").trim()
       if (title.isBlank()) continue
       val snippet = item.optString("snippet").replace(Regex("<[^>]+>"), " ").replace(Regex("\\s+"), " ").trim()
-      val slug = URLEncoder.encode(title.replace(' ', '_'), "UTF-8").replace("+", "%20")
-      val articleUrl = "https://${config.host}/wiki/$slug"
-      // Official Wikimedia WS-Export EPUB endpoint for Wikisource/Wikibooks
-      val wsExportUrl =
-        "https://ws-export.wmcloud.org/?format=epub&lang=${config.languageCode}&page=${URLEncoder.encode(title, "UTF-8")}"
-      val downloads =
-        if (config.host.contains("wikisource")) {
-          listOf(BookDownloadOption(BookFormat.EPUB, wsExportUrl, "application/epub+zip", "EPUB"))
-        } else {
-          emptyList()
-        }
-      out +=
-        BookItem(
-          id = "${descriptor.id}_$pageId",
-          providerId = descriptor.id,
-          providerName = descriptor.name,
-          tier = ProviderTier.FREE,
-          title = title,
-          authors = listOf("${config.projectLabel} Contributors"),
-          publisher = config.projectLabel,
-          description = snippet.takeIf { it.isNotBlank() },
-          subjects = listOf(config.projectLabel),
-          language = config.languageCode,
-          downloadOptions = downloads,
-          previewUrl = articleUrl,
-          isFree = true,
-          accessLabel = if (downloads.isNotEmpty()) "${descriptor.name} • Public Domain EPUB" else "${descriptor.name} • Online Text",
+      val coverUrl =
+        com.example.core.network.CoverUrlHelper.normalizeCoverUrl(
+          item.optJSONObject("thumbnail")?.optString("source"),
         )
+      out += buildWikiBookItem(pageId, title, snippet, coverUrl)
     }
     return out
   }
 
-  private fun fetchCommonsPdfs(apiUrl: String, cleanQ: String, page: Int): List<BookItem> {
+  private fun buildWikiBookItem(
+    pageId: Long,
+    title: String,
+    snippet: String,
+    coverUrl: String?,
+  ): BookItem {
+    val slug = URLEncoder.encode(title.replace(' ', '_'), "UTF-8").replace("+", "%20")
+    val articleUrl = "https://${config.host}/wiki/$slug"
+    val wsExportUrl =
+      "https://ws-export.wmcloud.org/?format=epub&lang=${config.languageCode}&page=${URLEncoder.encode(title, "UTF-8")}"
+    val downloads =
+      if (config.host.contains("wikisource")) {
+        listOf(BookDownloadOption(BookFormat.EPUB, wsExportUrl, "application/epub+zip", "EPUB"))
+      } else {
+        emptyList()
+      }
+    return BookItem(
+      id = "${descriptor.id}_$pageId",
+      providerId = descriptor.id,
+      providerName = descriptor.name,
+      tier = ProviderTier.FREE,
+      title = title,
+      authors = listOf("${config.projectLabel} Contributors"),
+      publisher = config.projectLabel,
+      description = snippet.takeIf { it.isNotBlank() },
+      subjects = listOf(config.projectLabel),
+      language = config.languageCode,
+      coverUrl = coverUrl,
+      downloadOptions = downloads,
+      previewUrl = articleUrl,
+      isFree = true,
+      accessLabel = if (downloads.isNotEmpty()) "${descriptor.name} • Public Domain EPUB" else "${descriptor.name} • Online Text",
+    )
+  }
+
+  private suspend fun fetchCommonsPdfs(apiUrl: String, cleanQ: String, page: Int): List<BookItem> {
     val limit = 12
     val offset = ((page - 1).coerceAtLeast(0)) * limit
     val url =
@@ -188,12 +237,13 @@ class MediaWikiBookProvider(
         .addQueryParameter("gsrlimit", limit.toString())
         .addQueryParameter("gsroffset", offset.toString())
         .addQueryParameter("prop", "imageinfo")
-        .addQueryParameter("iiprop", "url|size|mime")
+        .addQueryParameter("iiprop", "url|size|mime|thumburl")
+        .addQueryParameter("iiurlwidth", "320")
         .addQueryParameter("format", "json")
         .build()
 
     val body =
-      client.newCall(Request.Builder().url(url).get().build()).execute().use { res ->
+      client.newCall(Request.Builder().url(url).get().build()).executeCancellable { res ->
         if (!res.isSuccessful) throw NetworkErrorMapper.fromHttpCode(res.code, descriptor.name)
         res.body?.string().orEmpty()
       }
@@ -203,12 +253,19 @@ class MediaWikiBookProvider(
     while (keys.hasNext()) {
       val k = keys.next()
       val obj = pages.optJSONObject(k) ?: continue
-      val title = obj.optString("title").removePrefix("File:").substringBeforeLast('.').replace('_', ' ').trim()
+      val rawTitle = obj.optString("title").trim()
+      val title = rawTitle.removePrefix("File:").substringBeforeLast('.').replace('_', ' ').trim()
       val info = obj.optJSONArray("imageinfo")?.optJSONObject(0) ?: continue
       val fileUrl = info.optString("url").trim()
       if (!fileUrl.startsWith("http")) continue
+      val mime = info.optString("mime").trim().substringBefore(';').lowercase()
+      val cleanUrl = fileUrl.lowercase().substringBefore('?')
+      val isDjvu = "djvu" in mime || cleanUrl.endsWith(".djvu") || cleanUrl.endsWith(".djv") || rawTitle.lowercase().endsWith(".djvu")
+      val isVerifiedPdf = mime == "application/pdf" || (mime.isBlank() && cleanUrl.endsWith(".pdf"))
+      if (isDjvu || !isVerifiedPdf) continue
       val size = info.optLong("size", 0L).takeIf { it > 0L }
       val descUrl = info.optString("descriptionurl").takeIf { it.startsWith("http") }
+      val thumbUrl = com.example.core.network.CoverUrlHelper.normalizeCoverUrl(info.optString("thumburl"))
       out +=
         BookItem(
           id = "${descriptor.id}_$k",
@@ -220,6 +277,7 @@ class MediaWikiBookProvider(
           publisher = "Wikimedia Commons",
           subjects = listOf("Public Domain", "Open Archive"),
           language = "en",
+          coverUrl = thumbUrl,
           downloadOptions =
             listOf(
               BookDownloadOption(BookFormat.PDF, fileUrl, "application/pdf", "PDF", size),

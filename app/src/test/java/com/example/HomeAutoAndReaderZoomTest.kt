@@ -487,7 +487,9 @@ class HomeAutoAndReaderZoomTest {
         },
       ) {
         retryAttempts.get() >= 2 &&
-          vm.uiState.value.sections.first { it.id == HomeCategoryId.MATHEMATICS }.books.any { it.id == "recovered_math_1" }
+          vm.uiState.value.sections.first { it.id == HomeCategoryId.MATHEMATICS }.books.any { it.id == "recovered_math_1" } &&
+          vm.uiState.value.lastDiscoveryAtMs > 0L &&
+          !vm.uiState.value.isBackgroundRefreshing
       }
       assertTrue("Bounded backoff retry must recover Math book after 1st failure", retryAttempts.get() >= 2)
       assertTrue(

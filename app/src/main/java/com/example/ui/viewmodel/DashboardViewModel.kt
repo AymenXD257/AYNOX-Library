@@ -9,6 +9,8 @@ import com.example.data.local.DownloadedBookEntity
 import com.example.data.local.ReadingSessionEntity
 import com.example.data.local.ReadingStatus
 import java.util.Calendar
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
@@ -46,13 +48,13 @@ data class ReadingDashboardStats(
       val totalMinutes = totalSec / 60
       val totalPages = sessions.sumOf { it.pagesOrChaptersRead }
 
-      val startOfToday = dayStartMs(nowMs, 0)
+      val cal = Calendar.getInstance()
+      val startOfToday = dayStartMs(cal, nowMs, 0)
       val todaySessions = sessions.filter { it.startedAt >= startOfToday }
       val todayMinutes = todaySessions.sumOf { it.durationSeconds } / 60
       val todayPages = todaySessions.sumOf { it.pagesOrChaptersRead }
 
       val hourBuckets = IntArray(24)
-      val cal = Calendar.getInstance()
       sessions.forEach { s ->
         cal.timeInMillis = s.startedAt
         val h = cal.get(Calendar.HOUR_OF_DAY).coerceIn(0, 23)
@@ -69,9 +71,9 @@ data class ReadingDashboardStats(
 
       // 42-day calendar grid (6 weeks)
       val dayCounts = MutableList(42) { 0 }
-      val activeDaySet = mutableSetOf<Long>()
+      val activeDaySet = HashSet<Long>(sessions.size.coerceAtLeast(8))
       sessions.forEach { s ->
-        val dayStart = dayStartMs(s.startedAt, 0)
+        val dayStart = dayStartMs(cal, s.startedAt, 0)
         activeDaySet += dayStart
         val diffDays = ((startOfToday - dayStart) / 86_400_000L).toInt()
         if (diffDays in 0..41) {
@@ -84,7 +86,7 @@ data class ReadingDashboardStats(
       var streak = 0
       var probeOffset = if (startOfToday in activeDaySet) 0 else 1
       while (probeOffset <= 365) {
-        val d = dayStartMs(nowMs, -probeOffset)
+        val d = dayStartMs(cal, nowMs, -probeOffset)
         if (d in activeDaySet) {
           streak++
           probeOffset++
@@ -145,15 +147,15 @@ data class ReadingDashboardStats(
       )
     }
 
-    private fun dayStartMs(baseMs: Long, dayOffset: Int): Long =
-      Calendar.getInstance().apply {
-        timeInMillis = baseMs
-        add(Calendar.DAY_OF_YEAR, dayOffset)
-        set(Calendar.HOUR_OF_DAY, 0)
-        set(Calendar.MINUTE, 0)
-        set(Calendar.SECOND, 0)
-        set(Calendar.MILLISECOND, 0)
-      }.timeInMillis
+    private fun dayStartMs(cal: Calendar, baseMs: Long, dayOffset: Int): Long {
+      cal.timeInMillis = baseMs
+      if (dayOffset != 0) cal.add(Calendar.DAY_OF_YEAR, dayOffset)
+      cal.set(Calendar.HOUR_OF_DAY, 0)
+      cal.set(Calendar.MINUTE, 0)
+      cal.set(Calendar.SECOND, 0)
+      cal.set(Calendar.MILLISECOND, 0)
+      return cal.timeInMillis
+    }
   }
 }
 
@@ -164,6 +166,7 @@ class DashboardViewModel(
   private val collectionsRepo = container.collectionsRepository
   private val downloadRepo = container.downloadRepository
   private val prefs = container.preferencesStore
+  private val statsScope = CoroutineScope(viewModelScope.coroutineContext + Dispatchers.Default)
 
   val stats: StateFlow<ReadingDashboardStats> =
     combine(
@@ -172,7 +175,7 @@ class DashboardViewModel(
       prefs.appPreferences,
     ) { sessions, downloaded, appPrefs ->
       ReadingDashboardStats.compute(sessions, downloaded, appPrefs)
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), ReadingDashboardStats())
+    }.stateIn(statsScope, SharingStarted.WhileSubscribed(5000), ReadingDashboardStats())
 
   fun updateGoals(dailyMinutes: Int, dailyPages: Int, monthlyBooks: Int) {
     viewModelScope.launch {

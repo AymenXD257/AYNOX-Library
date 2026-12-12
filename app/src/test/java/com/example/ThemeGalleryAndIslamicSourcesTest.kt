@@ -269,7 +269,7 @@ class ThemeGalleryAndIslamicSourcesTest {
         moshi = moshi,
         opdsPremiumProvider = OpdsPremiumProvider(client) { OpdsServerConfig() },
       )
-    assertEquals(104, allProviders.size)
+    assertEquals(VerifiedSourceRegistry.TOTAL_SOURCE_COUNT, allProviders.size)
 
     val islamicProviders = allProviders.filter { LibraryCategory.ISLAMIC_HERITAGE in it.descriptor.categories }
     val islamicIds = islamicProviders.map { it.descriptor.id }.toSet()

@@ -6,6 +6,15 @@ import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import kotlinx.coroutines.flow.Flow
 
+data class CachedBookCountMeta(
+  val bookId: String,
+  val title: String,
+  val authors: String,
+  val subjects: String,
+  val language: String,
+  val providerId: String,
+)
+
 @Dao
 interface LibraryDao {
   @Query("SELECT * FROM downloaded_books ORDER BY sortOrder ASC, CASE WHEN lastReadAt > 0 THEN lastReadAt ELSE downloadedAt END DESC")
@@ -61,6 +70,55 @@ interface LibraryDao {
 
   @Query("SELECT COUNT(*) FROM downloaded_books WHERE coverUrl = :coverUrl")
   suspend fun countDownloadedBooksByCoverUrl(coverUrl: String): Int
+
+  // Per-Format Offline Files (allows multiple formats such as PDF + EPUB per bookId)
+  @Query("SELECT * FROM downloaded_book_formats ORDER BY downloadedAt DESC")
+  fun observeAllDownloadedFormats(): Flow<List<DownloadedBookFormatEntity>>
+
+  @Query("SELECT * FROM downloaded_book_formats ORDER BY downloadedAt DESC")
+  suspend fun getAllDownloadedFormatsOnce(): List<DownloadedBookFormatEntity>
+
+  @Query("SELECT * FROM downloaded_book_formats WHERE bookId = :bookId ORDER BY downloadedAt DESC")
+  fun observeDownloadedFormatsForBook(bookId: String): Flow<List<DownloadedBookFormatEntity>>
+
+  @Query("SELECT * FROM downloaded_book_formats WHERE bookId = :bookId ORDER BY downloadedAt DESC")
+  suspend fun getDownloadedFormatsForBook(bookId: String): List<DownloadedBookFormatEntity>
+
+  @Query("SELECT * FROM downloaded_book_formats WHERE bookId = :bookId AND format = :format LIMIT 1")
+  suspend fun getDownloadedFormat(bookId: String, format: String): DownloadedBookFormatEntity?
+
+  @Query("SELECT * FROM downloaded_book_formats WHERE fileHash = :fileHash LIMIT 1")
+  suspend fun getDownloadedFormatByHash(fileHash: String): DownloadedBookFormatEntity?
+
+  @Query("SELECT * FROM downloaded_book_formats WHERE sourceUrl = :sourceUrl LIMIT 1")
+  suspend fun getDownloadedFormatBySourceUrl(sourceUrl: String): DownloadedBookFormatEntity?
+
+  @Insert(onConflict = OnConflictStrategy.REPLACE)
+  suspend fun upsertDownloadedFormat(entry: DownloadedBookFormatEntity)
+
+  @Query(
+    "UPDATE downloaded_book_formats SET currentChapterIndex = :chapterIndex, currentScrollOffset = :scrollOffset, currentPdfPage = :pdfPage, totalChaptersOrPages = :totalCount, progressPercent = :progress, lastReadAt = :lastReadAt, isRtl = :isRtl WHERE bookId = :bookId AND format = :format",
+  )
+  suspend fun updateFormatReadingProgress(
+    bookId: String,
+    format: String,
+    chapterIndex: Int,
+    scrollOffset: Int,
+    pdfPage: Int,
+    totalCount: Int,
+    progress: Float,
+    lastReadAt: Long,
+    isRtl: Boolean,
+  )
+
+  @Query("DELETE FROM downloaded_book_formats WHERE bookId = :bookId AND format = :format")
+  suspend fun deleteDownloadedFormat(bookId: String, format: String)
+
+  @Query("DELETE FROM downloaded_book_formats WHERE bookId = :bookId")
+  suspend fun deleteAllFormatsForBook(bookId: String)
+
+  @Query("SELECT COUNT(*) FROM downloaded_book_formats WHERE localFilePath = :path")
+  suspend fun countDownloadedFormatsByFilePath(path: String): Int
 
   // Favorites
   @Query("SELECT * FROM favorite_books ORDER BY addedAt DESC")
@@ -228,8 +286,14 @@ interface LibraryDao {
   @Query("SELECT * FROM cached_books ORDER BY cachedAt DESC LIMIT 250")
   fun observeCachedBooks(): Flow<List<CachedBookEntity>>
 
+  @Query("SELECT bookId, title, authors, subjects, language, providerId FROM cached_books ORDER BY cachedAt DESC LIMIT 250")
+  fun observeCachedBookCountMeta(): Flow<List<CachedBookCountMeta>>
+
   @Query("SELECT * FROM cached_books ORDER BY cachedAt DESC LIMIT 250")
   suspend fun getCachedBooksOnce(): List<CachedBookEntity>
+
+  @Query("SELECT * FROM cached_books WHERE bookId = :bookId LIMIT 1")
+  suspend fun getCachedBook(bookId: String): CachedBookEntity?
 
   @Query("SELECT * FROM cached_books WHERE normalizedTitle LIKE '%' || :norm || '%' OR normalizedAuthors LIKE '%' || :norm || '%' ORDER BY cachedAt DESC LIMIT 12")
   suspend fun searchCachedBooks(norm: String): List<CachedBookEntity>

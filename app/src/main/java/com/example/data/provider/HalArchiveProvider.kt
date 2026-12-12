@@ -12,6 +12,7 @@ import com.example.core.model.ProviderTier
 import com.example.core.model.SearchField
 import com.example.core.model.SearchQuery
 import com.example.core.network.NetworkErrorMapper
+import com.example.core.network.executeCancellable
 import com.example.core.network.executeWithRetry
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -84,7 +85,7 @@ class HalArchiveProvider(
                 .build()
 
             val req = Request.Builder().url(url).get().build()
-            client.newCall(req).execute().use { res ->
+            client.newCall(req).executeCancellable { res ->
               if (!res.isSuccessful) throw NetworkErrorMapper.fromHttpCode(res.code, descriptor.name)
               parseHalResponse(res.body?.string().orEmpty(), start + rows)
             }
@@ -235,7 +236,7 @@ class IsidoreProvider(
                 .addQueryParameter("output", "json")
                 .addQueryParameter("replies", "12")
                 .build()
-            client.newCall(Request.Builder().url(url).get().build()).execute().use { res ->
+            client.newCall(Request.Builder().url(url).get().build()).executeCancellable { res ->
               if (!res.isSuccessful) throw NetworkErrorMapper.fromHttpCode(res.code, descriptor.name)
               parseIsidoreResponse(res.body?.string().orEmpty())
             }

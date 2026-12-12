@@ -11,7 +11,11 @@ import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.core.filter.IslamicContentFilterConfig
+import com.example.core.filter.IslamicFilterMode
+import com.example.core.filter.RestrictedContentCategory
 import com.example.core.i18n.AppLanguage
+import com.example.core.model.BookItem
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -165,7 +169,19 @@ data class AppPreferences(
   val translationTargetLangCode: String = "ar",
   val disabledProviderIds: Set<String> = emptySet(),
   val lastHomeDiscoveryAt: Long = 0L,
-)
+  val islamicFilterMode: IslamicFilterMode = IslamicFilterMode.SHOW_ALL,
+  val enabledRestrictedCategories: Set<RestrictedContentCategory> = RestrictedContentCategory.entries.toSet(),
+  val customRestrictedTopics: Set<String> = emptySet(),
+  val approvedRestrictedBookIds: Set<String> = emptySet(),
+) {
+  fun toIslamicFilterConfig(): IslamicContentFilterConfig =
+    IslamicContentFilterConfig(
+      mode = islamicFilterMode,
+      enabledCategories = enabledRestrictedCategories,
+      customTopics = customRestrictedTopics,
+      approvedOverrideBookIds = approvedRestrictedBookIds,
+    )
+}
 
 data class OpdsServerConfig(
   val isEnabled: Boolean = false,
@@ -174,6 +190,30 @@ data class OpdsServerConfig(
   val username: String = "",
   val password: String = "",
   val bearerToken: String = "",
+)
+
+data class BookViewSignal(
+  val bookId: String,
+  val dedupKey: String,
+  val title: String,
+  val authors: String,
+  val subjects: String,
+  val language: String,
+  val openCount: Int,
+  val lastOpenedAt: Long,
+)
+
+data class CategoryExploreSignal(
+  val categoryId: String,
+  val count: Int,
+  val lastExploredAt: Long,
+)
+
+data class PersonalizationSignalsSnapshot(
+  val bookViews: List<BookViewSignal> = emptyList(),
+  val exploredCategories: List<CategoryExploreSignal> = emptyList(),
+  val sessionSeed: Long = 0L,
+  val recentlyShownKeys: Set<String> = emptySet(),
 )
 
 class PreferencesStore(private val context: Context) {
@@ -216,6 +256,12 @@ class PreferencesStore(private val context: Context) {
     val DISABLED_PROVIDER_IDS = stringSetPreferencesKey("disabled_provider_ids")
     val LAST_HOME_DISCOVERY_AT = longPreferencesKey("last_home_discovery_at")
 
+    // Strictly local Islamic content filter controls (never synced to cloud)
+    val ISLAMIC_FILTER_MODE = stringPreferencesKey("islamic_filter_mode")
+    val RESTRICTED_CATEGORIES = stringSetPreferencesKey("islamic_restricted_categories")
+    val CUSTOM_RESTRICTED_TOPICS = stringSetPreferencesKey("islamic_custom_restricted_topics")
+    val APPROVED_RESTRICTED_BOOK_IDS = stringSetPreferencesKey("islamic_approved_override_ids")
+
     val OPDS_ENABLED = booleanPreferencesKey("opds_enabled")
     val OPDS_NAME = stringPreferencesKey("opds_name")
     val OPDS_URL = stringPreferencesKey("opds_url")
@@ -227,6 +273,12 @@ class PreferencesStore(private val context: Context) {
     val PDF_IMAGE_MAX_ZOOM = floatPreferencesKey("pdf_image_max_zoom")
     val PDF_IMAGE_DOUBLE_TAP_ZOOM = floatPreferencesKey("pdf_image_double_tap_zoom")
     val PDF_IMAGE_ROTATION_DEG = intPreferencesKey("pdf_image_rotation_deg")
+
+    // On-device recommendation behavioral signals & session rotation (never leaves device)
+    val BOOK_VIEW_SIGNALS = stringPreferencesKey("rec_book_view_signals")
+    val CATEGORY_EXPLORE_SIGNALS = stringPreferencesKey("rec_category_explore_signals")
+    val HOME_SESSION_SEED = longPreferencesKey("rec_home_session_seed")
+    val RECENTLY_SHOWN_BOOK_KEYS = stringSetPreferencesKey("rec_recently_shown_keys")
 
     fun pdfZoomKey(bookId: String) = floatPreferencesKey("pdf_book_zoom_${bookId.hashCode()}_${bookId.take(24)}")
   }
@@ -269,21 +321,23 @@ class PreferencesStore(private val context: Context) {
       )
     }
 
+  private fun mapImageZoomSettings(prefs: Preferences): ReaderImageZoomSettings {
+    val maxZoom = (prefs[Keys.PDF_IMAGE_MAX_ZOOM] ?: 5.0f).coerceIn(2.0f, 8.0f)
+    val doubleTapZoom = (prefs[Keys.PDF_IMAGE_DOUBLE_TAP_ZOOM] ?: 2.4f).coerceIn(1.5f, maxZoom)
+    val rawRotation = (prefs[Keys.PDF_IMAGE_ROTATION_DEG] ?: 0) % 360
+    val normalizedRotation = if (rawRotation in setOf(0, 90, 180, 270)) rawRotation else 0
+    return ReaderImageZoomSettings(
+      fitMode =
+        runCatching { PdfFitMode.valueOf(prefs[Keys.PDF_IMAGE_FIT_MODE] ?: "") }
+          .getOrDefault(PdfFitMode.FIT_PAGE),
+      maxZoomScale = maxZoom,
+      doubleTapZoomScale = doubleTapZoom,
+      rotationDegrees = normalizedRotation,
+    )
+  }
+
   val imageZoomSettings: Flow<ReaderImageZoomSettings> =
-    context.dataStore.data.map { prefs ->
-      val maxZoom = (prefs[Keys.PDF_IMAGE_MAX_ZOOM] ?: 5.0f).coerceIn(2.0f, 8.0f)
-      val doubleTapZoom = (prefs[Keys.PDF_IMAGE_DOUBLE_TAP_ZOOM] ?: 2.4f).coerceIn(1.5f, maxZoom)
-      val rawRotation = (prefs[Keys.PDF_IMAGE_ROTATION_DEG] ?: 0) % 360
-      val normalizedRotation = if (rawRotation in setOf(0, 90, 180, 270)) rawRotation else 0
-      ReaderImageZoomSettings(
-        fitMode =
-          runCatching { PdfFitMode.valueOf(prefs[Keys.PDF_IMAGE_FIT_MODE] ?: "") }
-            .getOrDefault(PdfFitMode.FIT_PAGE),
-        maxZoomScale = maxZoom,
-        doubleTapZoomScale = doubleTapZoom,
-        rotationDegrees = normalizedRotation,
-      )
-    }
+    context.dataStore.data.map(::mapImageZoomSettings)
 
   val appPreferences: Flow<AppPreferences> =
     context.dataStore.data.map { prefs ->
@@ -318,6 +372,16 @@ class PreferencesStore(private val context: Context) {
         translationTargetLangCode = prefs[Keys.TRANSLATION_TARGET_LANG] ?: "ar",
         disabledProviderIds = prefs[Keys.DISABLED_PROVIDER_IDS] ?: emptySet(),
         lastHomeDiscoveryAt = prefs[Keys.LAST_HOME_DISCOVERY_AT] ?: 0L,
+        islamicFilterMode =
+          runCatching { IslamicFilterMode.valueOf(prefs[Keys.ISLAMIC_FILTER_MODE] ?: "") }
+            .getOrDefault(IslamicFilterMode.SHOW_ALL),
+        enabledRestrictedCategories =
+          prefs[Keys.RESTRICTED_CATEGORIES]?.let { saved ->
+            if (NONE_SENTINEL in saved) emptySet()
+            else saved.mapNotNull { runCatching { RestrictedContentCategory.valueOf(it) }.getOrNull() }.toSet()
+          } ?: RestrictedContentCategory.entries.toSet(),
+        customRestrictedTopics = prefs[Keys.CUSTOM_RESTRICTED_TOPICS] ?: emptySet(),
+        approvedRestrictedBookIds = prefs[Keys.APPROVED_RESTRICTED_BOOK_IDS] ?: emptySet(),
       )
     }
 
@@ -333,9 +397,21 @@ class PreferencesStore(private val context: Context) {
       )
     }
 
+  val personalizationSignals: Flow<PersonalizationSignalsSnapshot> =
+    context.dataStore.data.map { prefs ->
+      PersonalizationSignalsSnapshot(
+        bookViews = decodeBookViews(prefs[Keys.BOOK_VIEW_SIGNALS]),
+        exploredCategories = decodeCategoryExplores(prefs[Keys.CATEGORY_EXPLORE_SIGNALS]),
+        sessionSeed = prefs[Keys.HOME_SESSION_SEED] ?: 0L,
+        recentlyShownKeys = prefs[Keys.RECENTLY_SHOWN_BOOK_KEYS] ?: emptySet(),
+      )
+    }
+
   suspend fun getCurrentOpdsConfig(): OpdsServerConfig = opdsConfig.first()
 
   suspend fun getCurrentAppPreferences(): AppPreferences = appPreferences.first()
+
+  suspend fun getCurrentPersonalizationSignals(): PersonalizationSignalsSnapshot = personalizationSignals.first()
 
   suspend fun updateReaderSettings(transform: (ReaderSettings) -> ReaderSettings) {
     val current = readerSettings.first()
@@ -400,6 +476,12 @@ class PreferencesStore(private val context: Context) {
       prefs[Keys.TRANSLATION_TARGET_LANG] = updated.translationTargetLangCode
       prefs[Keys.DISABLED_PROVIDER_IDS] = updated.disabledProviderIds
       prefs[Keys.LAST_HOME_DISCOVERY_AT] = updated.lastHomeDiscoveryAt
+      prefs[Keys.ISLAMIC_FILTER_MODE] = updated.islamicFilterMode.name
+      prefs[Keys.RESTRICTED_CATEGORIES] =
+        if (updated.enabledRestrictedCategories.isEmpty()) setOf(NONE_SENTINEL)
+        else updated.enabledRestrictedCategories.map { it.name }.toSet()
+      prefs[Keys.CUSTOM_RESTRICTED_TOPICS] = updated.customRestrictedTopics
+      prefs[Keys.APPROVED_RESTRICTED_BOOK_IDS] = updated.approvedRestrictedBookIds
     }
   }
 
@@ -477,6 +559,10 @@ class PreferencesStore(private val context: Context) {
   suspend fun resetPersonalizationPreferences() {
     context.dataStore.edit { prefs ->
       prefs.remove(Keys.PREFERRED_CATEGORIES)
+      prefs.remove(Keys.BOOK_VIEW_SIGNALS)
+      prefs.remove(Keys.CATEGORY_EXPLORE_SIGNALS)
+      prefs.remove(Keys.HOME_SESSION_SEED)
+      prefs.remove(Keys.RECENTLY_SHOWN_BOOK_KEYS)
     }
   }
 
@@ -492,19 +578,19 @@ class PreferencesStore(private val context: Context) {
   }
 
   suspend fun updateImageZoomSettings(transform: (ReaderImageZoomSettings) -> ReaderImageZoomSettings) {
-    val current = imageZoomSettings.first()
-    val updated = transform(current)
-    val safeMax = updated.maxZoomScale.coerceIn(2.0f, 8.0f)
-    val safeDoubleTap = updated.doubleTapZoomScale.coerceIn(1.5f, safeMax)
-    val safeRot = ((updated.rotationDegrees % 360) + 360) % 360
-    val snappedRot =
-      when {
-        safeRot in 45..134 -> 90
-        safeRot in 135..224 -> 180
-        safeRot in 225..314 -> 270
-        else -> 0
-      }
     context.dataStore.edit { prefs ->
+      val current = mapImageZoomSettings(prefs)
+      val updated = transform(current)
+      val safeMax = updated.maxZoomScale.coerceIn(2.0f, 8.0f)
+      val safeDoubleTap = updated.doubleTapZoomScale.coerceIn(1.5f, safeMax)
+      val safeRot = ((updated.rotationDegrees % 360) + 360) % 360
+      val snappedRot =
+        when {
+          safeRot in 45..134 -> 90
+          safeRot in 135..224 -> 180
+          safeRot in 225..314 -> 270
+          else -> 0
+        }
       prefs[Keys.PDF_IMAGE_FIT_MODE] = updated.fitMode.name
       prefs[Keys.PDF_IMAGE_MAX_ZOOM] = safeMax
       prefs[Keys.PDF_IMAGE_DOUBLE_TAP_ZOOM] = safeDoubleTap
@@ -534,5 +620,217 @@ class PreferencesStore(private val context: Context) {
     context.dataStore.edit { prefs ->
       prefs[Keys.LAST_HOME_DISCOVERY_AT] = timestampMs
     }
+  }
+
+  suspend fun setIslamicFilterMode(mode: IslamicFilterMode) {
+    updateAppPreferences { it.copy(islamicFilterMode = mode) }
+  }
+
+  suspend fun setRestrictedCategoryEnabled(
+    category: RestrictedContentCategory,
+    enabled: Boolean,
+  ) {
+    updateAppPreferences { current ->
+      val next =
+        if (enabled) current.enabledRestrictedCategories + category
+        else current.enabledRestrictedCategories - category
+      current.copy(enabledRestrictedCategories = next)
+    }
+  }
+
+  suspend fun addCustomRestrictedTopic(topic: String) {
+    val clean = topic.trim()
+    if (clean.length < 2) return
+    updateAppPreferences { current ->
+      if (current.customRestrictedTopics.any { it.equals(clean, ignoreCase = true) }) current
+      else current.copy(customRestrictedTopics = current.customRestrictedTopics + clean)
+    }
+  }
+
+  suspend fun removeCustomRestrictedTopic(topic: String) {
+    updateAppPreferences { current ->
+      current.copy(
+        customRestrictedTopics = current.customRestrictedTopics.filterNot { it.equals(topic, ignoreCase = true) }.toSet(),
+      )
+    }
+  }
+
+  suspend fun setBookFilterOverride(
+    bookId: String,
+    allowed: Boolean,
+  ) {
+    updateAppPreferences { current ->
+      val next =
+        if (allowed) current.approvedRestrictedBookIds + bookId
+        else current.approvedRestrictedBookIds - bookId
+      current.copy(approvedRestrictedBookIds = next)
+    }
+  }
+
+  suspend fun clearBookFilterOverrides() {
+    updateAppPreferences { it.copy(approvedRestrictedBookIds = emptySet()) }
+  }
+
+  suspend fun restoreDefaultIslamicFilter() {
+    updateAppPreferences { current ->
+      current.copy(
+        islamicFilterMode = IslamicFilterMode.SHOW_ALL,
+        enabledRestrictedCategories = RestrictedContentCategory.entries.toSet(),
+        customRestrictedTopics = emptySet(),
+        approvedRestrictedBookIds = emptySet(),
+      )
+    }
+  }
+
+  suspend fun recordBookViewSignal(
+    book: BookItem,
+    nowMs: Long = System.currentTimeMillis(),
+  ) {
+    val bookId = sanitizeField(book.id, 100)
+    if (bookId.isBlank()) return
+    val dedupKey = sanitizeField(book.dedupKey, 120)
+    val title = sanitizeField(book.title, 120)
+    val authors = sanitizeField(book.authors.joinToString(", "), 120)
+    val subjects = sanitizeField(book.subjects.joinToString("|"), 180)
+    val language = sanitizeField(book.language, 16).ifBlank { "en" }
+
+    context.dataStore.edit { prefs ->
+      val current = decodeBookViews(prefs[Keys.BOOK_VIEW_SIGNALS]).toMutableList()
+      val existingIdx = current.indexOfFirst { it.bookId == bookId || (dedupKey.isNotBlank() && it.dedupKey == dedupKey) }
+      val nextEntry =
+        if (existingIdx >= 0) {
+          val prev = current.removeAt(existingIdx)
+          prev.copy(
+            title = title.ifBlank { prev.title },
+            authors = authors.ifBlank { prev.authors },
+            subjects = subjects.ifBlank { prev.subjects },
+            language = language,
+            openCount = (prev.openCount + 1).coerceAtMost(500),
+            lastOpenedAt = maxOf(prev.lastOpenedAt, nowMs),
+          )
+        } else {
+          BookViewSignal(
+            bookId = bookId,
+            dedupKey = dedupKey,
+            title = title,
+            authors = authors,
+            subjects = subjects,
+            language = language,
+            openCount = 1,
+            lastOpenedAt = nowMs,
+          )
+        }
+      current.add(0, nextEntry)
+      val bounded = current.sortedByDescending { it.lastOpenedAt }.take(MAX_BOOK_VIEW_SIGNALS)
+      prefs[Keys.BOOK_VIEW_SIGNALS] = encodeBookViews(bounded)
+    }
+  }
+
+  suspend fun recordCategoryExploreSignal(
+    categoryId: String,
+    nowMs: Long = System.currentTimeMillis(),
+  ) {
+    val cleanId = sanitizeField(categoryId, 48)
+    if (cleanId.isBlank()) return
+    context.dataStore.edit { prefs ->
+      val current = decodeCategoryExplores(prefs[Keys.CATEGORY_EXPLORE_SIGNALS]).toMutableList()
+      val existingIdx = current.indexOfFirst { it.categoryId == cleanId }
+      val nextEntry =
+        if (existingIdx >= 0) {
+          val prev = current.removeAt(existingIdx)
+          prev.copy(
+            count = (prev.count + 1).coerceAtMost(500),
+            lastExploredAt = maxOf(prev.lastExploredAt, nowMs),
+          )
+        } else {
+          CategoryExploreSignal(
+            categoryId = cleanId,
+            count = 1,
+            lastExploredAt = nowMs,
+          )
+        }
+      current.add(0, nextEntry)
+      val bounded = current.sortedByDescending { it.lastExploredAt }.take(MAX_CATEGORY_SIGNALS)
+      prefs[Keys.CATEGORY_EXPLORE_SIGNALS] = encodeCategoryExplores(bounded)
+    }
+  }
+
+  suspend fun advanceHomeSessionSeed(): Long {
+    var nextSeed = 1L
+    context.dataStore.edit { prefs ->
+      nextSeed = (prefs[Keys.HOME_SESSION_SEED] ?: 0L) + 1L
+      prefs[Keys.HOME_SESSION_SEED] = nextSeed
+    }
+    return nextSeed
+  }
+
+  suspend fun updateRecentlyShownBookKeys(keys: Set<String>) {
+    val bounded = keys.filter { it.isNotBlank() }.take(MAX_RECENTLY_SHOWN_KEYS).toSet()
+    context.dataStore.edit { prefs ->
+      prefs[Keys.RECENTLY_SHOWN_BOOK_KEYS] = bounded
+    }
+  }
+
+  private fun sanitizeField(raw: String, maxLen: Int): String =
+    raw.replace('\t', ' ').replace('\n', ' ').replace('\r', ' ').trim().take(maxLen)
+
+  private fun encodeBookViews(items: List<BookViewSignal>): String =
+    items.joinToString("\n") { s ->
+      listOf(
+        s.bookId,
+        s.dedupKey,
+        s.title,
+        s.authors,
+        s.subjects,
+        s.language,
+        s.openCount.toString(),
+        s.lastOpenedAt.toString(),
+      ).joinToString("\t")
+    }
+
+  private fun decodeBookViews(raw: String?): List<BookViewSignal> {
+    if (raw.isNullOrBlank()) return emptyList()
+    return raw.lineSequence().mapNotNull { line ->
+      val parts = line.split('\t')
+      if (parts.size < 8) return@mapNotNull null
+      val openCount = parts[6].toIntOrNull() ?: 1
+      val lastOpenedAt = parts[7].toLongOrNull() ?: 0L
+      if (parts[0].isBlank()) return@mapNotNull null
+      BookViewSignal(
+        bookId = parts[0],
+        dedupKey = parts[1],
+        title = parts[2],
+        authors = parts[3],
+        subjects = parts[4],
+        language = parts[5].ifBlank { "en" },
+        openCount = openCount.coerceAtLeast(1),
+        lastOpenedAt = lastOpenedAt,
+      )
+    }.toList()
+  }
+
+  private fun encodeCategoryExplores(items: List<CategoryExploreSignal>): String =
+    items.joinToString("\n") { c ->
+      "${c.categoryId}\t${c.count}\t${c.lastExploredAt}"
+    }
+
+  private fun decodeCategoryExplores(raw: String?): List<CategoryExploreSignal> {
+    if (raw.isNullOrBlank()) return emptyList()
+    return raw.lineSequence().mapNotNull { line ->
+      val parts = line.split('\t')
+      if (parts.size < 3 || parts[0].isBlank()) return@mapNotNull null
+      CategoryExploreSignal(
+        categoryId = parts[0],
+        count = (parts[1].toIntOrNull() ?: 1).coerceAtLeast(1),
+        lastExploredAt = parts[2].toLongOrNull() ?: 0L,
+      )
+    }.toList()
+  }
+
+  companion object {
+    private const val NONE_SENTINEL = "__NONE__"
+    private const val MAX_BOOK_VIEW_SIGNALS = 60
+    private const val MAX_CATEGORY_SIGNALS = 25
+    private const val MAX_RECENTLY_SHOWN_KEYS = 40
   }
 }

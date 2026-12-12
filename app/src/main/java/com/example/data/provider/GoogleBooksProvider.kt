@@ -14,6 +14,7 @@ import com.example.core.model.SearchField
 import com.example.core.model.SearchQuery
 import com.example.core.model.SortOption
 import com.example.core.network.NetworkErrorMapper
+import com.example.core.network.executeCancellable
 import com.example.core.network.executeWithRetry
 import com.squareup.moshi.JsonClass
 import com.squareup.moshi.Moshi
@@ -54,6 +55,8 @@ data class GoogleVolumeInfo(
   val language: String? = null,
   val previewLink: String? = null,
   val infoLink: String? = null,
+  val averageRating: Double? = null,
+  val ratingsCount: Int? = null,
 )
 
 @JsonClass(generateAdapter = true)
@@ -66,6 +69,10 @@ data class GoogleIndustryId(
 data class GoogleImageLinks(
   val smallThumbnail: String? = null,
   val thumbnail: String? = null,
+  val small: String? = null,
+  val medium: String? = null,
+  val large: String? = null,
+  val extraLarge: String? = null,
 )
 
 @JsonClass(generateAdapter = true)
@@ -156,7 +163,7 @@ class GoogleBooksProvider(
             }
 
             val req = Request.Builder().url(builder.build()).get().build()
-            client.newCall(req).execute().use { res ->
+            client.newCall(req).executeCancellable { res ->
               if (!res.isSuccessful) {
                 throw NetworkErrorMapper.fromHttpCode(res.code, descriptor.name)
               }
@@ -254,7 +261,11 @@ class GoogleBooksProvider(
 
     val isbn13 = info?.industryIdentifiers?.firstOrNull { it.type == "ISBN_13" }?.identifier
     val isbn10 = info?.industryIdentifiers?.firstOrNull { it.type == "ISBN_10" }?.identifier
-    val cover = (info?.imageLinks?.thumbnail ?: info?.imageLinks?.smallThumbnail)?.let { normalizeHttps(it) }
+    val links = info?.imageLinks
+    val cover =
+      com.example.core.network.CoverUrlHelper.selectBestCoverUrl(
+        listOf(links?.medium, links?.small, links?.thumbnail, links?.large, links?.smallThumbnail, links?.extraLarge),
+      )
 
     val accessLabel =
       when {
@@ -289,6 +300,14 @@ class GoogleBooksProvider(
       isDrmProtected = isForSale,
       accessLabel = accessLabel,
       license = if (isForSale) "Commercial Storefront (DRM)" else "Google Books Public/Free",
+      averageRating = info?.averageRating?.takeIf { it > 0.0 },
+      ratingsCount = info?.ratingsCount?.takeIf { it > 0 },
+      ratingsSource =
+        if ((info?.averageRating ?: 0.0) > 0.0 || (info?.ratingsCount ?: 0) > 0) {
+          "Google Books"
+        } else {
+          null
+        },
     )
   }
 

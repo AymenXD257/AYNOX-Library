@@ -12,6 +12,7 @@ import com.example.core.model.ProviderTier
 import com.example.core.model.SearchQuery
 import com.example.core.network.NetworkErrorMapper
 import com.example.core.network.NetworkFailure
+import com.example.core.network.executeCancellable
 import com.example.core.network.executeWithRetry
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.Dispatchers
@@ -20,6 +21,16 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
+
+data class DirectBookEntry(
+  val title: String,
+  val url: String,
+  val format: BookFormat? = null,
+  val description: String? = null,
+  val coverUrl: String? = null,
+  val subject: String? = null,
+  val fileSizeBytes: Long? = null,
+)
 
 sealed class GitHubCatalogSourceConfig(
   open val descriptor: ProviderDescriptor,
@@ -36,6 +47,7 @@ sealed class GitHubCatalogSourceConfig(
     override val defaultLanguage: String,
     val baseUrl: String = "https://api.github.com",
     val rawBaseUrl: String = "https://raw.githubusercontent.com",
+    val fallbackEntries: List<DirectBookEntry> = emptyList(),
   ) : GitHubCatalogSourceConfig(descriptor, defaultSubject, defaultLanguage)
 
   data class RawMarkdownLinks(
@@ -44,6 +56,20 @@ sealed class GitHubCatalogSourceConfig(
     val authorLabel: String,
     override val defaultSubject: String,
     override val defaultLanguage: String,
+    val webBaseUrl: String? = null,
+    val fallbackEntries: List<DirectBookEntry> = emptyList(),
+  ) : GitHubCatalogSourceConfig(descriptor, defaultSubject, defaultLanguage)
+
+  data class GitHubReleaseAndBooks(
+    override val descriptor: ProviderDescriptor,
+    val owner: String,
+    val repo: String,
+    val branch: String,
+    val authorLabel: String,
+    override val defaultSubject: String,
+    override val defaultLanguage: String,
+    val fallbackEntries: List<DirectBookEntry> = emptyList(),
+    val baseUrl: String = "https://api.github.com",
   ) : GitHubCatalogSourceConfig(descriptor, defaultSubject, defaultLanguage)
 
   data class GitHubOrgRepos(
@@ -161,6 +187,7 @@ class GitHubCatalogProvider(
           when (config) {
             is GitHubCatalogSourceConfig.GitHubTreePdfs -> fetchTreePdfs(config)
             is GitHubCatalogSourceConfig.RawMarkdownLinks -> fetchMarkdownLinks(config)
+            is GitHubCatalogSourceConfig.GitHubReleaseAndBooks -> fetchReleaseAndFallbackBooks(config)
             is GitHubCatalogSourceConfig.GitHubOrgRepos -> fetchOrgRepos(config)
           }
         }
@@ -171,18 +198,36 @@ class GitHubCatalogProvider(
     return parsed
   }
 
-  private fun fetchTreePdfs(cfg: GitHubCatalogSourceConfig.GitHubTreePdfs): List<BookItem> {
+  private suspend fun fetchTreePdfs(cfg: GitHubCatalogSourceConfig.GitHubTreePdfs): List<BookItem> {
     val apiUrl = "${cfg.baseUrl.trimEnd('/')}/repos/${cfg.owner}/${cfg.repo}/git/trees/${cfg.branch}?recursive=1"
-    val body = executeGet(apiUrl)
+    val body =
+      try {
+        executeGet(apiUrl)
+      } catch (t: Throwable) {
+        if (cfg.fallbackEntries.isNotEmpty()) {
+          return cfg.fallbackEntries.map { toDirectBookItem(cfg.descriptor, cfg.authorLabel, cfg.defaultSubject, cfg.defaultLanguage, it) }
+        }
+        throw t
+      }
     val root = JSONObject(body)
-    val tree = root.optJSONArray("tree") ?: return emptyList()
+    val tree = root.optJSONArray("tree") ?: return cfg.fallbackEntries.map {
+      toDirectBookItem(cfg.descriptor, cfg.authorLabel, cfg.defaultSubject, cfg.defaultLanguage, it)
+    }
     val results = mutableListOf<BookItem>()
     for (i in 0 until tree.length()) {
       val node = tree.optJSONObject(i) ?: continue
       if (node.optString("type") != "blob") continue
       val path = node.optString("path")
       if (!path.endsWith(".pdf", ignoreCase = true) && !path.endsWith(".epub", ignoreCase = true)) continue
+      val lowerPath = path.lowercase()
+      if ("/icons/" in lowerPath || "/fig/" in lowerPath || "/images/" in lowerPath || "/badge" in lowerPath ||
+        lowerPath.endsWith("/cc.pdf") || lowerPath.endsWith("/by.pdf") || lowerPath.endsWith("/sa.pdf") ||
+        "license" in lowerPath
+      ) {
+        continue
+      }
       val size = node.optLong("size", 0L).takeIf { it > 0L }
+      if (size != null && size < MIN_BOOK_BINARY_BYTES) continue
       val fileName = path.substringAfterLast('/')
       val cleanTitle =
         fileName
@@ -230,62 +275,244 @@ class GitHubCatalogProvider(
           accessLabel = "${cfg.descriptor.name} • Direct ${format.label}",
         )
     }
+    if (results.isEmpty() && cfg.fallbackEntries.isNotEmpty()) {
+      return cfg.fallbackEntries.map { toDirectBookItem(cfg.descriptor, cfg.authorLabel, cfg.defaultSubject, cfg.defaultLanguage, it) }
+    }
     return results
   }
 
-  private fun fetchMarkdownLinks(cfg: GitHubCatalogSourceConfig.RawMarkdownLinks): List<BookItem> {
-    val markdown = executeGet(cfg.rawMarkdownUrl)
-    val linkRegex = Regex("""\[([^\]\n]{3,140})\]\((https?://[^)\s]+)\)""")
+  private suspend fun fetchMarkdownLinks(cfg: GitHubCatalogSourceConfig.RawMarkdownLinks): List<BookItem> {
+    val markdown =
+      try {
+        executeGet(cfg.rawMarkdownUrl)
+      } catch (t: Throwable) {
+        if (cfg.fallbackEntries.isNotEmpty()) {
+          return cfg.fallbackEntries.map { toDirectBookItem(cfg.descriptor, cfg.authorLabel, cfg.defaultSubject, cfg.defaultLanguage, it) }
+        }
+        throw t
+      }
+    val parsed = parseMarkdownCatalog(markdown, cfg)
+    if (parsed.isEmpty() && cfg.fallbackEntries.isNotEmpty()) {
+      return cfg.fallbackEntries.map { toDirectBookItem(cfg.descriptor, cfg.authorLabel, cfg.defaultSubject, cfg.defaultLanguage, it) }
+    }
+    return parsed
+  }
+
+  internal fun parseMarkdownCatalog(
+    markdown: String,
+    cfg: GitHubCatalogSourceConfig.RawMarkdownLinks,
+  ): List<BookItem> {
+    // Strip markdown image badges `[![alt](img)](url)` or `![alt](img)` before extracting links
+    val cleanedMarkdown =
+      markdown
+        .replace(Regex("""\[!\[[^\]]*\]\([^)]+\)\]\([^)]+\)"""), "")
+        .replace(Regex("""!\[[^\]]*\]\([^)]+\)"""), "")
+    val refMap = HashMap<String, String>()
+    val refDefRegex = Regex("""^\s*\[([^\]]+)\]:\s*(\S+)""")
+    cleanedMarkdown.lineSequence().forEach { line ->
+      val m = refDefRegex.find(line)
+      if (m != null) {
+        val key = m.groupValues[1].trim().lowercase()
+        val refUrl = resolveMarkdownTarget(m.groupValues[2].trim(), cfg.webBaseUrl)
+        if (refUrl != null) refMap[key] = refUrl
+      }
+    }
+
+    val inlineLinkRegex = Regex("""\[([^\]\n]{3,160})\]\(([^)\s]+)\)""")
+    val refLinkRegex = Regex("""\[([^\]\n]{3,160})\]\[([^\]\n]{0,120})\]""")
     val results = mutableListOf<BookItem>()
     var currentHeading = cfg.defaultSubject
     val seenUrls = HashSet<String>()
 
-    markdown.lineSequence().forEach { line ->
+    fun recordEntry(rawTitle: String, rawTarget: String) {
+      val title = rawTitle.replace(Regex("[*_`]+"), "").trim()
+      val url = resolveMarkdownTarget(rawTarget.trim(), cfg.webBaseUrl) ?: return
+      if (title.length < 3 || isJunkBookLink(title, url) || !seenUrls.add(url)) return
+      val lowerUrl = url.lowercase()
+      val downloadOptions =
+        when {
+          lowerUrl.endsWith(".pdf") || lowerUrl.contains(".pdf?") ->
+            listOf(BookDownloadOption(BookFormat.PDF, url, "application/pdf", "PDF"))
+          lowerUrl.endsWith(".epub") || lowerUrl.contains(".epub?") ->
+            listOf(BookDownloadOption(BookFormat.EPUB, url, "application/epub+zip", "EPUB"))
+          else -> emptyList()
+        }
+      results +=
+        BookItem(
+          id = "${cfg.descriptor.id}_${url.hashCode().toUInt()}",
+          providerId = cfg.descriptor.id,
+          providerName = cfg.descriptor.name,
+          tier = ProviderTier.FREE,
+          title = title,
+          authors = listOf(cfg.authorLabel),
+          description = "Chapter / Section: $currentHeading",
+          subjects = listOf(cfg.defaultSubject, currentHeading).distinct(),
+          language = cfg.defaultLanguage,
+          downloadOptions = downloadOptions,
+          previewUrl = url,
+          isFree = true,
+          accessLabel =
+            if (downloadOptions.isNotEmpty()) "${cfg.descriptor.name} • Direct ${downloadOptions.first().format.label}"
+            else "${cfg.descriptor.name} • Open Chapter",
+        )
+    }
+
+    cleanedMarkdown.lineSequence().forEach { line ->
       val trimmed = line.trim()
+      if (refDefRegex.containsMatchIn(trimmed)) return@forEach
       if (trimmed.startsWith("#")) {
         val h = trimmed.trimStart('#').trim()
         if (h.length in 2..60 && !h.startsWith("<")) {
           currentHeading = h
         }
       } else {
-        linkRegex.findAll(trimmed).forEach { match ->
-          val title = match.groupValues[1].trim()
-          val url = match.groupValues[2].trim()
-          if (title.length < 3 || !seenUrls.add(url)) return@forEach
-          val lowerUrl = url.lowercase()
-          val downloadOptions =
-            when {
-              lowerUrl.endsWith(".pdf") || lowerUrl.contains(".pdf?") ->
-                listOf(BookDownloadOption(BookFormat.PDF, url, "application/pdf", "PDF"))
-              lowerUrl.endsWith(".epub") || lowerUrl.contains(".epub?") ->
-                listOf(BookDownloadOption(BookFormat.EPUB, url, "application/epub+zip", "EPUB"))
-              else -> emptyList()
-            }
-          results +=
-            BookItem(
-              id = "${cfg.descriptor.id}_${url.hashCode().toUInt()}",
-              providerId = cfg.descriptor.id,
-              providerName = cfg.descriptor.name,
-              tier = ProviderTier.FREE,
-              title = title,
-              authors = listOf(cfg.authorLabel),
-              description = "Category: $currentHeading",
-              subjects = listOf(cfg.defaultSubject, currentHeading).distinct(),
-              language = cfg.defaultLanguage,
-              downloadOptions = downloadOptions,
-              previewUrl = url,
-              isFree = true,
-              accessLabel =
-                if (downloadOptions.isNotEmpty()) "${cfg.descriptor.name} • Direct ${downloadOptions.first().format.label}"
-                else "${cfg.descriptor.name} • Web Resource",
-            )
+        inlineLinkRegex.findAll(trimmed).forEach { match ->
+          recordEntry(match.groupValues[1], match.groupValues[2])
+        }
+        refLinkRegex.findAll(trimmed).forEach { match ->
+          val title = match.groupValues[1]
+          val refKey = match.groupValues[2].trim().ifBlank { title.trim() }.lowercase()
+          val resolved = refMap[refKey] ?: return@forEach
+          recordEntry(title, resolved)
         }
       }
     }
     return results
   }
 
-  private fun fetchOrgRepos(cfg: GitHubCatalogSourceConfig.GitHubOrgRepos): List<BookItem> {
+  private suspend fun fetchReleaseAndFallbackBooks(
+    cfg: GitHubCatalogSourceConfig.GitHubReleaseAndBooks,
+  ): List<BookItem> {
+    val out = mutableListOf<BookItem>()
+    val seenUrls = HashSet<String>()
+    val apiUrl = "${cfg.baseUrl.trimEnd('/')}/repos/${cfg.owner}/${cfg.repo}/releases/latest"
+    runCatching {
+      val body = executeGet(apiUrl)
+      val release = JSONObject(body)
+      val tag = release.optString("tag_name").trim()
+      val assets = release.optJSONArray("assets")
+      if (assets != null) {
+        for (i in 0 until assets.length()) {
+          val a = assets.optJSONObject(i) ?: continue
+          val name = a.optString("name").trim()
+          val dlUrl = a.optString("browser_download_url").trim()
+          if (!dlUrl.startsWith("http")) continue
+          val lower = name.lowercase()
+          val format =
+            when {
+              lower.endsWith(".pdf") -> BookFormat.PDF
+              lower.endsWith(".epub") -> BookFormat.EPUB
+              else -> continue
+            }
+          val size = a.optLong("size", 0L).takeIf { it > 0L }
+          if (size != null && size < MIN_BOOK_BINARY_BYTES) continue
+          if (!seenUrls.add(dlUrl)) continue
+          val cleanTitle =
+            name.substringBeforeLast('.')
+              .replace('_', ' ')
+              .replace('-', ' ')
+              .replace(Regex("\\s+"), " ")
+              .trim()
+          val mime = if (format == BookFormat.PDF) "application/pdf" else "application/epub+zip"
+          out +=
+            BookItem(
+              id = "${cfg.descriptor.id}_rel_${name.hashCode().toUInt()}",
+              providerId = cfg.descriptor.id,
+              providerName = cfg.descriptor.name,
+              tier = ProviderTier.FREE,
+              title = if (tag.isNotBlank()) "${cfg.descriptor.name} — $cleanTitle ($tag)" else cleanTitle,
+              authors = listOf(cfg.authorLabel),
+              publisher = cfg.descriptor.name,
+              description = "${cfg.descriptor.tagline} • Release $tag ($name)",
+              subjects = listOf(cfg.defaultSubject, "Open Textbook", "Release Edition").distinct(),
+              language = cfg.defaultLanguage,
+              downloadOptions = listOf(BookDownloadOption(format, dlUrl, mime, format.label, size)),
+              previewUrl = "https://github.com/${cfg.owner}/${cfg.repo}/releases/latest",
+              isFree = true,
+              fileSizeBytes = size,
+              accessLabel = "${cfg.descriptor.name} • Direct ${format.label}",
+            )
+        }
+      }
+    }
+    cfg.fallbackEntries.forEach { entry ->
+      if (seenUrls.add(entry.url)) {
+        out += toDirectBookItem(cfg.descriptor, cfg.authorLabel, cfg.defaultSubject, cfg.defaultLanguage, entry)
+      }
+    }
+    return out
+  }
+
+  private fun toDirectBookItem(
+    descriptor: ProviderDescriptor,
+    authorLabel: String,
+    defaultSubject: String,
+    defaultLanguage: String,
+    entry: DirectBookEntry,
+  ): BookItem {
+    val lower = entry.url.lowercase()
+    val inferredFormat =
+      entry.format
+        ?: when {
+          lower.endsWith(".pdf") || lower.contains(".pdf?") -> BookFormat.PDF
+          lower.endsWith(".epub") || lower.contains(".epub?") -> BookFormat.EPUB
+          else -> null
+        }
+    val downloadOptions =
+      when (inferredFormat) {
+        BookFormat.PDF ->
+          listOf(BookDownloadOption(BookFormat.PDF, entry.url, "application/pdf", "PDF", entry.fileSizeBytes))
+        BookFormat.EPUB ->
+          listOf(BookDownloadOption(BookFormat.EPUB, entry.url, "application/epub+zip", "EPUB", entry.fileSizeBytes))
+        else -> emptyList()
+      }
+    return BookItem(
+      id = "${descriptor.id}_${entry.url.hashCode().toUInt()}",
+      providerId = descriptor.id,
+      providerName = descriptor.name,
+      tier = ProviderTier.FREE,
+      title = entry.title,
+      authors = listOf(authorLabel),
+      publisher = descriptor.name,
+      description = entry.description ?: descriptor.tagline,
+      subjects = listOfNotNull(defaultSubject, entry.subject).distinct(),
+      language = defaultLanguage,
+      coverUrl = entry.coverUrl,
+      downloadOptions = downloadOptions,
+      previewUrl = entry.url,
+      isFree = true,
+      fileSizeBytes = entry.fileSizeBytes,
+      accessLabel =
+        if (downloadOptions.isNotEmpty()) "${descriptor.name} • Direct ${downloadOptions.first().format.label}"
+        else "${descriptor.name} • Open Textbook",
+    )
+  }
+
+  private fun resolveMarkdownTarget(rawTarget: String, webBaseUrl: String?): String? {
+    val trimmed = rawTarget.trim().trim('<', '>')
+    if (trimmed.isBlank() || trimmed.startsWith("#") || trimmed.startsWith("mailto:")) return null
+    if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) return trimmed
+    val base = webBaseUrl?.trimEnd('/') ?: return null
+    val normalizedPath =
+      trimmed.removePrefix("./").let { p ->
+        if (p.endsWith(".md", ignoreCase = true)) "${p.substringBeforeLast('.')}.html" else p
+      }
+    return "$base/$normalizedPath"
+  }
+
+  private fun isJunkBookLink(title: String, url: String): Boolean {
+    val lowerTitle = title.lowercase().trim()
+    val lowerUrl = url.lowercase().trim()
+    if (lowerTitle.startsWith("![") || lowerTitle.isBlank()) return true
+    if (JUNK_TITLE_SUBSTRINGS.any { it in lowerTitle }) return true
+    if (JUNK_URL_SUBSTRINGS.any { it in lowerUrl }) return true
+    if (lowerUrl.endsWith(".svg") || lowerUrl.endsWith(".png") || lowerUrl.endsWith(".jpg") || lowerUrl.endsWith(".gif")) {
+      return true
+    }
+    return false
+  }
+
+  private suspend fun fetchOrgRepos(cfg: GitHubCatalogSourceConfig.GitHubOrgRepos): List<BookItem> {
     val apiUrl = "${cfg.baseUrl.trimEnd('/')}/orgs/${cfg.org}/repos?per_page=100&sort=updated"
     val arr = JSONArray(executeGet(apiUrl))
     val results = mutableListOf<BookItem>()
@@ -318,21 +545,25 @@ class GitHubCatalogProvider(
           publishedDate = updated,
           previewUrl = homepage ?: htmlUrl,
           isFree = true,
-          downloadCount = stars,
+          downloadCount = null,
+          likesCount = null,
+          likesSource = null,
+          starsCount = stars.takeIf { it > 0 },
+          starsSource = if (stars > 0) "GitHub Stars" else null,
           accessLabel = "${cfg.descriptor.name} • Open Repository",
         )
     }
     return results
   }
 
-  private fun executeGet(url: String): String {
+  private suspend fun executeGet(url: String): String {
     val req =
       Request.Builder()
         .url(url)
         .header("Accept", "application/vnd.github+json, text/plain, */*")
         .get()
         .build()
-    client.newCall(req).execute().use { res ->
+    return client.newCall(req).executeCancellable { res ->
       if (res.code == 403 || res.code == 429) {
         val remaining = res.header("X-RateLimit-Remaining")
         if (res.code == 429 || remaining == "0") {
@@ -342,7 +573,7 @@ class GitHubCatalogProvider(
       if (!res.isSuccessful) {
         throw NetworkErrorMapper.fromHttpCode(res.code, descriptor.name)
       }
-      return res.body?.string().orEmpty()
+      res.body?.string().orEmpty()
     }
   }
 
@@ -360,6 +591,28 @@ class GitHubCatalogProvider(
   }
 
   companion object {
+    private const val MIN_BOOK_BINARY_BYTES = 40_000L
+
+    private val JUNK_TITLE_SUBSTRINGS =
+      listOf(
+        "build status", "continuous integration", "license", "creative commons",
+        "badge", "sponsor", "donate", "buy ", "purchase", "print edition",
+        "open in colab", "binder", "pull request", "open an issue",
+        "post an issue", "guidelines for contributions", "patreon", "paypal",
+        "amazon", "shields.io",
+      )
+
+    private val JUNK_URL_SUBSTRINGS =
+      listOf(
+        "shields.io", "badgen.net", "travis-ci.", "circleci.com", "codecov.io",
+        "/actions/workflows", "/issues", "/compare", "/pulls", "/stargazers",
+        "/contributors", "amazon.", "amzn.to", "nostarch.com", "bookshop.org",
+        "oreilly.com", "packtpub.com", "manning.com", "apress.com",
+        "paypal.", "patreon.com", "opencollective.com", "buymeacoffee.com",
+        "creativecommons.org", "mybinder.org", "colab.research.google.com",
+        "groups.google.com", "zulipchat.com",
+      )
+
     private val sessionCache = ConcurrentHashMap<String, List<BookItem>>()
 
     fun clearSessionCache() {

@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.Uri
 import com.example.core.model.BookItem
 import com.example.core.model.ProviderTier
+import com.example.core.network.CoverUrlHelper
 import com.example.data.local.BookmarkEntity
 import com.example.data.local.CollectionBookEntity
 import com.example.data.local.CollectionEntity
@@ -65,6 +66,7 @@ class LibraryCollectionsRepository(
   private val libraryDao: LibraryDao,
   private val moshi: Moshi,
   private val preferencesStore: PreferencesStore? = null,
+  private val onClearNetworkAndImageCaches: () -> Unit = {},
 ) {
   private val bookAdapter by lazy { moshi.adapter(BookItem::class.java) }
   private val exportAdapter by lazy { moshi.adapter(AnnotationExportPayload::class.java) }
@@ -129,9 +131,13 @@ class LibraryCollectionsRepository(
     return next
   }
 
-  fun decodeFavoriteBook(fav: FavoriteBookEntity): BookItem =
-    runCatching { bookAdapter.fromJson(fav.bookJson) }.getOrNull()
-      ?: BookItem(
+  fun decodeFavoriteBook(fav: FavoriteBookEntity): BookItem {
+    val parsed = runCatching { bookAdapter.fromJson(fav.bookJson) }.getOrNull()
+    val bestCover = CoverUrlHelper.selectBestCoverUrl(listOf(parsed?.coverUrl, fav.coverUrl))
+    return if (parsed != null) {
+      if (bestCover == parsed.coverUrl) parsed else parsed.copy(coverUrl = bestCover)
+    } else {
+      BookItem(
         id = fav.bookId,
         providerId = fav.providerId,
         providerName = fav.providerName,
@@ -139,21 +145,29 @@ class LibraryCollectionsRepository(
         title = fav.title,
         authors = fav.authors.split(",").map { it.trim() }.filter { it.isNotBlank() },
         language = fav.language,
-        coverUrl = fav.coverUrl,
+        coverUrl = bestCover,
         isFree = fav.isFree,
       )
+    }
+  }
 
-  fun decodeQueueBook(entry: ReadingQueueEntity): BookItem =
-    runCatching { bookAdapter.fromJson(entry.bookJson) }.getOrNull()
-      ?: BookItem(
+  fun decodeQueueBook(entry: ReadingQueueEntity): BookItem {
+    val parsed = runCatching { bookAdapter.fromJson(entry.bookJson) }.getOrNull()
+    val bestCover = CoverUrlHelper.selectBestCoverUrl(listOf(parsed?.coverUrl, entry.coverUrl))
+    return if (parsed != null) {
+      if (bestCover == parsed.coverUrl) parsed else parsed.copy(coverUrl = bestCover)
+    } else {
+      BookItem(
         id = entry.bookId,
         providerId = "queue",
         providerName = entry.providerName,
         tier = if (entry.tier == ProviderTier.PREMIUM.name) ProviderTier.PREMIUM else ProviderTier.FREE,
         title = entry.title,
         authors = entry.authors.split(",").map { it.trim() }.filter { it.isNotBlank() },
-        coverUrl = entry.coverUrl,
+        coverUrl = bestCover,
       )
+    }
+  }
 
   suspend fun addToReadingQueue(book: BookItem) {
     val json = runCatching { bookAdapter.toJson(book) }.getOrDefault("")
@@ -373,7 +387,15 @@ class LibraryCollectionsRepository(
     libraryDao.clearAllSearchCache()
     libraryDao.clearCachedBooks()
     withContext(Dispatchers.IO) {
-      runCatching { context.cacheDir.listFiles()?.forEach { it.deleteRecursively() } }
+      runCatching { onClearNetworkAndImageCaches() }
+      runCatching {
+        val protectedDirs = setOf("http_cache", "coil_cover_cache", "litert_lm_cache")
+        context.cacheDir.listFiles()?.forEach { child ->
+          if (child.name !in protectedDirs) {
+            child.deleteRecursively()
+          }
+        }
+      }
     }
   }
 

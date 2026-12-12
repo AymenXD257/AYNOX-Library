@@ -78,6 +78,7 @@ fun FilterScreen(
   searchAllLibraries: Boolean = false,
   onToggleSearchAllLibraries: (() -> Unit)? = null,
   onOpenManageSources: (() -> Unit)? = null,
+  hasCitationMetrics: Boolean = false,
   modifier: Modifier = Modifier,
 ) {
   val strings = LocalAynoxStrings.current
@@ -132,7 +133,7 @@ fun FilterScreen(
               fontWeight = FontWeight.SemiBold,
             )
             Text(
-              text = "Sorted by ${draft.sortOption.label}",
+              text = strings.sortedByFormat.format(strings.sortOptionLabel(draft.sortOption)),
               style = MaterialTheme.typography.bodySmall,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -199,19 +200,24 @@ fun FilterScreen(
 
         item {
           ExpandableFilterSection(
-            title = "Sorting",
-            subtitle = draft.sortOption.label,
+            title = strings.sortingTitle,
+            subtitle = strings.sortOptionLabel(draft.sortOption),
             initiallyExpanded = true,
           ) {
             FlowRow(
               horizontalArrangement = Arrangement.spacedBy(8.dp),
               verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-              SortOption.entries.forEach { option ->
+              val sortChoices =
+                remember(hasCitationMetrics, draft.sortOption) {
+                  if (hasCitationMetrics || draft.sortOption == SortOption.MOST_CITED) SortOption.entries
+                  else SortOption.entries.filter { it != SortOption.MOST_CITED }
+                }
+              sortChoices.forEach { option ->
                 FilterChip(
                   selected = draft.sortOption == option,
                   onClick = { draft = draft.copy(sortOption = option) },
-                  label = { Text(option.label) },
+                  label = { Text(strings.sortOptionLabel(option)) },
                   modifier = Modifier.testTag("filter_sort_${option.name.lowercase()}"),
                 )
               }

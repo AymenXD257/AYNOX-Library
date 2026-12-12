@@ -9,10 +9,13 @@ import com.google.ai.edge.litertlm.Conversation
 import com.google.ai.edge.litertlm.ConversationConfig
 import com.google.ai.edge.litertlm.Engine
 import com.google.ai.edge.litertlm.EngineConfig
+import com.google.ai.edge.litertlm.ExperimentalApi
+import com.google.ai.edge.litertlm.ExperimentalFlags
 import com.google.ai.edge.litertlm.Message
 import com.google.ai.edge.litertlm.SamplerConfig
 import com.google.ai.edge.litertlm.ThinkingConfig
 import java.io.File
+import java.io.RandomAccessFile
 import java.util.concurrent.Executors
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.asCoroutineDispatcher
@@ -65,6 +68,8 @@ internal data class LocalConversationRequest(
   val systemInstruction: String,
   val initialMessages: List<LocalChatTurn>,
   val temperature: Double,
+  val topP: Double,
+  val topK: Int,
   val maxOutputTokens: Int,
   val enableThinking: Boolean,
 )
@@ -88,12 +93,155 @@ internal interface LocalLlmBackendFactory {
   ): LocalLlmEngineHandle
 }
 
+private object LiteRtNativePreloader {
+  @Volatile
+  private var attemptedSystemLoad = false
+
+  fun ensureLoaded() {
+    if (attemptedSystemLoad) return
+    synchronized(this) {
+      if (attemptedSystemLoad) return
+      attemptedSystemLoad = true
+      try {
+        System.loadLibrary("litertlm_jni")
+      } catch (_: UnsatisfiedLinkError) {
+        // Fallback to LiteRT-LM's NativeLibraryLoader / LocalLlmEngine's ABI error handling
+      }
+    }
+  }
+}
+
+/**
+ * Compatibility bridge between LiteRT-LM 0.17.1 (`Qwen3DataProcessor::MessageToTemplateInput`
+ * unwrapping single-text message parts into a plain string) and 0.18+ `.litertlm` model artifacts
+ * (`Qwen3-0.6B`, `Qwen2.5-1.5B-Instruct`) whose embedded Jinja `format_content` macro only handles
+ * lists of typed parts (`for item in content`), which otherwise evaluates `format_content(str)` to
+ * `""` and strips every system and user turn from the prompt.
+ */
+internal object LitertLmTemplateCompat {
+  private const val MACRO_START = "{%- macro format_content(content) -%}"
+  private const val MACRO_END = "{%- endmacro -%}"
+  private const val UNIVERSAL_FORMAT_CONTENT_MACRO =
+    "{%- macro format_content(content) -%}\n" +
+      "    {%- if content is string -%}\n" +
+      "        {{- content -}}\n" +
+      "    {%- elif content is sequence -%}\n" +
+      "        {%- for item in content -%}\n" +
+      "            {%- if item['type'] == 'text' -%}\n" +
+      "                {{- item['text'] -}}\n" +
+      "            {%- elif item['type'] == 'tool_response' -%}\n" +
+      "                {%- if item['response'] is mapping or item['response'] is sequence -%}\n" +
+      "                    {{- item['response'] | tojson -}}\n" +
+      "                {%- else -%}\n" +
+      "                    {{- item['response'] | string -}}\n" +
+      "                {%- endif -%}\n" +
+      "            {%- endif -%}\n" +
+      "        {%- endfor -%}\n" +
+      "    {%- endif -%}\n" +
+      "{%- endmacro -%}"
+
+  fun resolveCompatiblePromptTemplate(modelFile: File): String? {
+    if (!modelFile.exists() || !modelFile.isFile || modelFile.length() < 64L) return null
+    val headerBytes =
+      runCatching {
+        RandomAccessFile(modelFile, "r").use { raf ->
+          val len = minOf(modelFile.length(), 65_536L).toInt()
+          ByteArray(len).also { raf.readFully(it) }
+        }
+      }.getOrNull() ?: return null
+    return resolveCompatiblePromptTemplateFromHeader(headerBytes)
+  }
+
+  internal fun resolveCompatiblePromptTemplateFromHeader(headerBytes: ByteArray): String? {
+    val rawTemplate = extractEmbeddedJinjaTemplate(headerBytes) ?: return null
+    return patchTemplateIfNeeded(rawTemplate)
+  }
+
+  internal fun extractEmbeddedJinjaTemplate(headerBytes: ByteArray): String? {
+    val needle = MACRO_START.toByteArray(Charsets.UTF_8)
+    val startIdx = indexOfBytes(headerBytes, needle)
+    if (startIdx < 0) return null
+
+    // LlmMetadata protobuf field #7 (`jinja_prompt_template`, wire tag 0x3A + varint length) precedes startIdx
+    val protobufLen = decodePrecedingProtobufStringLength(headerBytes, startIdx, fieldTag = 0x3A)
+    if (protobufLen != null && protobufLen > needle.size && startIdx + protobufLen <= headerBytes.size) {
+      return String(headerBytes, startIdx, protobufLen, Charsets.UTF_8)
+    }
+
+    // Fallback boundary scan up to the last Jinja closing tag before trailing binary protobuf bytes
+    val headerText = String(headerBytes, startIdx, headerBytes.size - startIdx, Charsets.UTF_8)
+    val genPromptIdx = headerText.indexOf("add_generation_prompt")
+    if (genPromptIdx < 0) return null
+    val endIfTag = "{%- endif -%}"
+    val endIdx = headerText.indexOf(endIfTag, genPromptIdx)
+    if (endIdx < 0) return null
+    return headerText.substring(0, endIdx + endIfTag.length)
+  }
+
+  internal fun patchTemplateIfNeeded(template: String): String? {
+    val macroStartIdx = template.indexOf(MACRO_START)
+    if (macroStartIdx < 0) return null
+    val macroEndIdx = template.indexOf(MACRO_END, macroStartIdx)
+    if (macroEndIdx < 0) return null
+    val macroBody = template.substring(macroStartIdx, macroEndIdx + MACRO_END.length)
+    if (macroBody.contains("content is string")) return null
+    return buildString(template.length + 128) {
+      append(template, 0, macroStartIdx)
+      append(UNIVERSAL_FORMAT_CONTENT_MACRO)
+      append(template, macroEndIdx + MACRO_END.length, template.length)
+    }
+  }
+
+  private fun decodePrecedingProtobufStringLength(
+    bytes: ByteArray,
+    stringStart: Int,
+    fieldTag: Int,
+  ): Int? {
+    for (varintBytes in 1..4) {
+      val tagPos = stringStart - varintBytes - 1
+      if (tagPos < 0) break
+      if ((bytes[tagPos].toInt() and 0xFF) != fieldTag) continue
+      var value = 0
+      var shift = 0
+      var valid = true
+      for (i in 0 until varintBytes) {
+        val b = bytes[tagPos + 1 + i].toInt() and 0xFF
+        val isLast = (i == varintBytes - 1)
+        if ((b and 0x80) != 0 && isLast) {
+          valid = false
+          break
+        }
+        if ((b and 0x80) == 0 && !isLast) {
+          valid = false
+          break
+        }
+        value = value or ((b and 0x7F) shl shift)
+        shift += 7
+      }
+      if (valid && value > 0) return value
+    }
+    return null
+  }
+
+  private fun indexOfBytes(haystack: ByteArray, needle: ByteArray): Int {
+    if (needle.isEmpty() || haystack.size < needle.size) return -1
+    outer@ for (i in 0..(haystack.size - needle.size)) {
+      for (j in needle.indices) {
+        if (haystack[i + j] != needle[j]) continue@outer
+      }
+      return i
+    }
+    return -1
+  }
+}
+
 internal class DefaultLiteRtLlmBackendFactory : LocalLlmBackendFactory {
   override fun createEngine(
     modelPath: String,
     maxNumTokens: Int,
     cacheDir: String,
   ): LocalLlmEngineHandle {
+    LiteRtNativePreloader.ensureLoaded()
     val cfg =
       EngineConfig(
         modelPath = modelPath,
@@ -107,6 +255,7 @@ internal class DefaultLiteRtLlmBackendFactory : LocalLlmBackendFactory {
         engine.initialize()
       }
 
+      @OptIn(ExperimentalApi::class)
       override fun createConversation(request: LocalConversationRequest): LocalLlmConversationHandle {
         val systemContents =
           request.systemInstruction.trim().takeIf { it.isNotEmpty() }?.let { Contents.of(it) }
@@ -120,37 +269,54 @@ internal class DefaultLiteRtLlmBackendFactory : LocalLlmBackendFactory {
         val dynamicSeed = (System.currentTimeMillis() and 0x7FFFFFFFL).toInt().coerceAtLeast(1)
         val sampler =
           SamplerConfig(
-            topK = 32,
-            topP = 0.90,
+            topK = request.topK,
+            topP = request.topP,
             temperature = request.temperature,
             seed = dynamicSeed,
           )
+        val extraContext = mapOf<String, Any>("enable_thinking" to request.enableThinking)
+        val thinkingCfg = ThinkingConfig(enableThinking = request.enableThinking)
+
+        val compatTemplate = LitertLmTemplateCompat.resolveCompatiblePromptTemplate(File(modelPath))
+        val prevOverwrite =
+          if (compatTemplate != null) ExperimentalFlags.overwritePromptTemplate else null
+        if (compatTemplate != null) {
+          ExperimentalFlags.overwritePromptTemplate = compatTemplate
+        }
 
         val conversation: Conversation =
           try {
-            engine.createConversation(
-              ConversationConfig(
-                systemInstruction = systemContents,
-                initialMessages = initialMsgs,
-                samplerConfig = sampler,
-                maxOutputToken = request.maxOutputTokens,
-                thinkingConfig = ThinkingConfig(enableThinking = request.enableThinking),
-              ),
-            )
-          } catch (c: CancellationException) {
-            throw c
-          } catch (t: Throwable) {
-            runCatching {
-              Log.w(TAG, "Retrying createConversation without ThinkingConfig: ${t.message}")
+            try {
+              engine.createConversation(
+                ConversationConfig(
+                  systemInstruction = systemContents,
+                  initialMessages = initialMsgs,
+                  samplerConfig = sampler,
+                  extraContext = extraContext,
+                  maxOutputToken = request.maxOutputTokens,
+                  thinkingConfig = thinkingCfg,
+                ),
+              )
+            } catch (c: CancellationException) {
+              throw c
+            } catch (t: Throwable) {
+              runCatching {
+                Log.w(TAG, "Retrying createConversation without ThinkingConfig: ${t.message}")
+              }
+              engine.createConversation(
+                ConversationConfig(
+                  systemInstruction = systemContents,
+                  initialMessages = initialMsgs,
+                  samplerConfig = sampler,
+                  extraContext = extraContext,
+                  maxOutputToken = request.maxOutputTokens,
+                ),
+              )
             }
-            engine.createConversation(
-              ConversationConfig(
-                systemInstruction = systemContents,
-                initialMessages = initialMsgs,
-                samplerConfig = sampler,
-                maxOutputToken = request.maxOutputTokens,
-              ),
-            )
+          } finally {
+            if (compatTemplate != null) {
+              ExperimentalFlags.overwritePromptTemplate = prevOverwrite
+            }
           }
 
         return object : LocalLlmConversationHandle {
@@ -162,7 +328,19 @@ internal class DefaultLiteRtLlmBackendFactory : LocalLlmBackendFactory {
 
           override fun sendMessageStream(userMessage: String): Flow<LocalLlmChunk> =
             flow {
-              conversation.sendMessageAsync(userMessage).collect { message ->
+              val msgFlow =
+                try {
+                  conversation.sendMessageAsync(
+                    Message.user(userMessage),
+                    extraContext = extraContext,
+                    thinkingConfig = thinkingCfg,
+                  )
+                } catch (c: CancellationException) {
+                  throw c
+                } catch (_: Throwable) {
+                  conversation.sendMessageAsync(userMessage)
+                }
+              msgFlow.collect { message ->
                 val textPart =
                   message.contents.contents
                     .filterIsInstance<Content.Text>()
@@ -227,19 +405,17 @@ internal class ThinkingTagStreamFilter {
         val openIdx = current.indexOf("<think>", ignoreCase = true)
         if (openIdx >= 0) {
           if (openIdx > 0) {
-            val before = current.substring(0, openIdx)
-            visOut.append(before)
-            visibleAcc.append(before)
+            val before = stripControlTokens(current.substring(0, openIdx), partial = false)
+            appendVisible(before, visOut)
           }
           pending.delete(0, openIdx + "<think>".length)
           insideThink = true
         } else {
-          val safeKeep = if (finalFlush) 0 else partialTagSuffixLength(current, "<think>")
+          val safeKeep = if (finalFlush) 0 else partialKnownTagSuffixLength(current)
           val emitLen = current.length - safeKeep
           if (emitLen > 0) {
-            val emitPart = current.substring(0, emitLen)
-            visOut.append(emitPart)
-            visibleAcc.append(emitPart)
+            val cleaned = stripControlTokens(current.substring(0, emitLen), partial = false)
+            appendVisible(cleaned, visOut)
             pending.delete(0, emitLen)
           } else {
             break
@@ -271,9 +447,31 @@ internal class ThinkingTagStreamFilter {
     }
 
     return StepResult(
-      visibleDelta = stripControlTokens(visOut.toString(), partial = !finalFlush),
+      visibleDelta = visOut.toString(),
       thoughtDelta = thOut.toString(),
     )
+  }
+
+  private fun appendVisible(chunk: String, visOut: StringBuilder) {
+    if (chunk.isEmpty()) return
+    val effective =
+      if (visibleAcc.isEmpty() && visOut.isEmpty()) {
+        chunk.trimStart('\r', '\n')
+      } else {
+        chunk
+      }
+    if (effective.isNotEmpty()) {
+      visOut.append(effective)
+      visibleAcc.append(effective)
+    }
+  }
+
+  private fun partialKnownTagSuffixLength(text: String): Int {
+    var best = partialTagSuffixLength(text, "<think>")
+    for (tag in STREAM_CONTROL_TAGS) {
+      best = maxOf(best, partialTagSuffixLength(text, tag))
+    }
+    return best
   }
 
   private fun partialTagSuffixLength(text: String, tag: String): Int {
@@ -288,6 +486,19 @@ internal class ThinkingTagStreamFilter {
   }
 
   companion object {
+    private val STREAM_CONTROL_TAGS =
+      listOf(
+        "<|im_end|>",
+        "<|im_start|>assistant",
+        "<|im_start|>user",
+        "<|im_start|>system",
+        "<|im_start|>",
+        "<|endoftext|>",
+        "<｜end▁of▁sentence｜>",
+        "<｜Assistant｜>",
+        "<｜User｜>",
+      )
+
     private val CONTROL_TOKEN_REGEX =
       Regex(
         "<\\|im_end\\|>|<\\|im_start\\|>(?:assistant|user|system)?|<\\|endoftext\\|>|<｜end▁of▁sentence｜>|<｜Assistant｜>|<｜User｜>|</?think>",
@@ -316,6 +527,7 @@ internal class ThinkingTagStreamFilter {
         .replace("<｜end▁of▁sentence｜>", "", ignoreCase = true)
         .replace("<|im_start|>assistant", "", ignoreCase = true)
         .replace("<|im_start|>user", "", ignoreCase = true)
+        .replace("<|im_start|>system", "", ignoreCase = true)
         .replace("<|im_start|>", "", ignoreCase = true)
         .replace("<｜Assistant｜>", "", ignoreCase = true)
         .replace("<｜User｜>", "", ignoreCase = true)
@@ -431,7 +643,9 @@ class LocalLlmEngine internal constructor(
     conversationHistory: List<LocalChatTurn> = emptyList(),
     sessionKey: String = "default",
     maxOutputTokens: Int = 720,
-    temperature: Double = 0.35,
+    temperature: Double? = null,
+    topP: Double? = null,
+    topK: Int? = null,
     enableThinking: Boolean = false,
   ): Flow<LocalLlmStreamEvent> =
     flow {
@@ -439,6 +653,13 @@ class LocalLlmEngine internal constructor(
       require(cleanUser.isNotEmpty()) { "Prompt must not be blank." }
 
       mutex.withLock {
+        // Official Qwen3 baselines:
+        // Non-thinking mode: temperature = 0.7, topP = 0.8, topK = 20 (minP = 0 default)
+        // Thinking mode:     temperature = 0.6, topP = 0.95, topK = 20
+        val effectiveTemp = temperature ?: if (enableThinking) 0.6 else 0.7
+        val effectiveTopP = topP ?: if (enableThinking) 0.95 else 0.8
+        val effectiveTopK = topK ?: 20
+
         val maxNumTokens = resolveMaxNumTokens(modelId, modelPath)
         val clampedMaxOut =
           maxOutputTokens.coerceIn(
@@ -469,7 +690,8 @@ class LocalLlmEngine internal constructor(
 
         try {
           val engine = ensureEngineReadyInternal(modelId, modelName, modelPath, minRamMb)
-          val conversationSignature = "${modelPath}::${sessionKey}::${safeSystem.hashCode()}::${enableThinking}"
+          val conversationSignature =
+            "${modelPath}::${sessionKey}::${safeSystem.hashCode()}::${enableThinking}::${effectiveTemp}::${effectiveTopP}::${effectiveTopK}"
           val existing = activeConversation
           val canReuse =
             existing != null &&
@@ -479,7 +701,7 @@ class LocalLlmEngine internal constructor(
 
           val conversation =
             if (canReuse) {
-              existing!!
+              existing
             } else {
               invalidateConversationInternal()
               val created =
@@ -487,7 +709,9 @@ class LocalLlmEngine internal constructor(
                   LocalConversationRequest(
                     systemInstruction = safeSystem,
                     initialMessages = trimmedHistory,
-                    temperature = temperature,
+                    temperature = effectiveTemp,
+                    topP = effectiveTopP,
+                    topK = effectiveTopK,
                     maxOutputTokens = effectiveMaxOut,
                     enableThinking = enableThinking,
                   ),
@@ -550,15 +774,10 @@ class LocalLlmEngine internal constructor(
           }
 
           var (finalVisible, fallbackThought) = collectSingleAttempt(conversation)
-          var resolved =
-            when {
-              finalVisible.isNotEmpty() -> finalVisible
-              fallbackThought.isNotEmpty() -> fallbackThought
-              else -> ""
-            }
 
-          // Automatic single recovery retry on a fresh Conversation if weights hit abrupt EOS / empty output
-          if (resolved.isEmpty()) {
+          // Automatic single recovery retry on a fresh Conversation if visible output is empty
+          // (e.g. abrupt EOS or model emitted only internal <think> tokens without a user-facing answer)
+          if (finalVisible.isEmpty()) {
             invalidateConversationInternal()
             val recoveryHistory = trimmedHistory.takeLast(2)
             val recoveredConv =
@@ -566,7 +785,9 @@ class LocalLlmEngine internal constructor(
                 LocalConversationRequest(
                   systemInstruction = safeSystem,
                   initialMessages = recoveryHistory,
-                  temperature = minOf(temperature, 0.25),
+                  temperature = 0.7,
+                  topP = 0.8,
+                  topK = 20,
                   maxOutputTokens = effectiveMaxOut,
                   enableThinking = false,
                 ),
@@ -576,14 +797,17 @@ class LocalLlmEngine internal constructor(
             activeConversationHistory = recoveryHistory
             val (retryVisible, retryThought) = collectSingleAttempt(recoveredConv)
             finalVisible = retryVisible
-            fallbackThought = retryThought
-            resolved =
-              when {
-                retryVisible.isNotEmpty() -> retryVisible
-                retryThought.isNotEmpty() -> retryThought
-                else -> ""
-              }
+            if (retryThought.isNotEmpty()) {
+              fallbackThought = retryThought
+            }
           }
+
+          val resolved =
+            when {
+              finalVisible.isNotEmpty() -> finalVisible
+              fallbackThought.isNotEmpty() -> fallbackThought
+              else -> ""
+            }
 
           if (resolved.isEmpty()) {
             invalidateConversationInternal()
@@ -676,7 +900,9 @@ class LocalLlmEngine internal constructor(
     conversationHistory: List<LocalChatTurn> = emptyList(),
     sessionKey: String = "oneshot",
     maxOutputTokens: Int = 640,
-    temperature: Double = 0.35,
+    temperature: Double? = null,
+    topP: Double? = null,
+    topK: Int? = null,
   ): Result<String> =
     try {
       var finalAnswer: String? = null
@@ -691,6 +917,8 @@ class LocalLlmEngine internal constructor(
         sessionKey = sessionKey,
         maxOutputTokens = maxOutputTokens,
         temperature = temperature,
+        topP = topP,
+        topK = topK,
         enableThinking = false,
       ).collect { event ->
         if (event is LocalLlmStreamEvent.Completed) {
@@ -854,14 +1082,17 @@ class LocalLlmEngine internal constructor(
 
   suspend fun unloadIfIdle() {
     if (_status.value.state == LocalInferenceRuntimeState.RUNNING) return
-    mutex.withLock {
-      if (_status.value.state == LocalInferenceRuntimeState.RUNNING) return@withLock
+    if (!mutex.tryLock()) return
+    try {
+      if (_status.value.state == LocalInferenceRuntimeState.RUNNING) return
       withContext(inferenceDispatcher) {
         if (activeEngine != null || activeConversation != null) {
           closeInternal()
           _status.value = LocalEngineStatusSnapshot(state = LocalInferenceRuntimeState.NO_MODEL_SELECTED)
         }
       }
+    } finally {
+      mutex.unlock()
     }
   }
 

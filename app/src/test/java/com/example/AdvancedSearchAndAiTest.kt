@@ -546,6 +546,19 @@ class AdvancedSearchAndAiUnitTest {
     override suspend fun countDownloadedBooksByFilePath(path: String) = 0
     override suspend fun countDownloadedBooksByCoverUrl(coverUrl: String) = 0
 
+    override fun observeAllDownloadedFormats() = flowOf(emptyList<com.example.data.local.DownloadedBookFormatEntity>())
+    override suspend fun getAllDownloadedFormatsOnce() = emptyList<com.example.data.local.DownloadedBookFormatEntity>()
+    override fun observeDownloadedFormatsForBook(bookId: String) = flowOf(emptyList<com.example.data.local.DownloadedBookFormatEntity>())
+    override suspend fun getDownloadedFormatsForBook(bookId: String) = emptyList<com.example.data.local.DownloadedBookFormatEntity>()
+    override suspend fun getDownloadedFormat(bookId: String, format: String): com.example.data.local.DownloadedBookFormatEntity? = null
+    override suspend fun getDownloadedFormatByHash(fileHash: String): com.example.data.local.DownloadedBookFormatEntity? = null
+    override suspend fun getDownloadedFormatBySourceUrl(sourceUrl: String): com.example.data.local.DownloadedBookFormatEntity? = null
+    override suspend fun upsertDownloadedFormat(entry: com.example.data.local.DownloadedBookFormatEntity) = Unit
+    override suspend fun updateFormatReadingProgress(bookId: String, format: String, chapterIndex: Int, scrollOffset: Int, pdfPage: Int, totalCount: Int, progress: Float, lastReadAt: Long, isRtl: Boolean) = Unit
+    override suspend fun deleteDownloadedFormat(bookId: String, format: String) = Unit
+    override suspend fun deleteAllFormatsForBook(bookId: String) = Unit
+    override suspend fun countDownloadedFormatsByFilePath(path: String) = 0
+
     override fun observeFavorites() = flowOf(emptyList<FavoriteBookEntity>())
     override suspend fun getFavoritesOnce() = emptyList<FavoriteBookEntity>()
     override suspend fun upsertFavorite(favorite: FavoriteBookEntity) = Unit
@@ -619,7 +632,21 @@ class AdvancedSearchAndAiUnitTest {
     override suspend fun clearDismissedRecommendations() = Unit
 
     override fun observeCachedBooks() = flowOf(cachedBooks.values.toList())
+    override fun observeCachedBookCountMeta() =
+      flowOf(
+        cachedBooks.values.map {
+          com.example.data.local.CachedBookCountMeta(
+            bookId = it.bookId,
+            title = it.title,
+            authors = it.authors,
+            subjects = it.subjects,
+            language = it.language,
+            providerId = it.providerId,
+          )
+        },
+      )
     override suspend fun getCachedBooksOnce() = cachedBooks.values.toList()
+    override suspend fun getCachedBook(bookId: String): CachedBookEntity? = cachedBooks[bookId]
     override suspend fun searchCachedBooks(norm: String): List<CachedBookEntity> =
       cachedBooks.values.filter {
         it.normalizedTitle.contains(norm) || it.normalizedAuthors.contains(norm) || it.subjects.lowercase().contains(norm)
@@ -816,6 +843,7 @@ class AdvancedSearchAndAiRobolectricTest {
           AppDatabase.MIGRATION_7_8,
           AppDatabase.MIGRATION_8_9,
           AppDatabase.MIGRATION_9_10,
+          AppDatabase.MIGRATION_10_11,
         )
         .allowMainThreadQueries()
         .build()

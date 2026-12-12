@@ -1,11 +1,16 @@
 package com.example.ui.viewmodel
 
+import androidx.compose.runtime.Immutable
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.AppContainer
+import com.example.core.filter.ContentFilterCandidate
+import com.example.core.filter.IslamicContentFilter
+import com.example.core.filter.IslamicContentFilterConfig
 import com.example.core.model.AvailabilityFilter
 import com.example.core.model.BookDownloadOption
+import com.example.core.model.BookIdentityHelper
 import com.example.core.model.BookItem
 import com.example.core.model.FormatFilter
 import com.example.core.model.LanguageFilter
@@ -21,16 +26,21 @@ import com.example.core.model.SortOption
 import com.example.core.model.SourceAccessType
 import com.example.core.model.YearFilter
 import com.example.core.recommendation.HomeCategoryClassifier
+import com.example.core.recommendation.HomeCategoryId
 import com.example.core.recommendation.IslamicSubcategory
 import com.example.core.recommendation.RecommendationEngine
+import com.example.core.search.SearchRanker
 import com.example.core.search.SearchTextNormalizer
 import com.example.core.search.UserSearchSignals
 import com.example.data.local.DownloadedBookEntity
+import com.example.data.local.DownloadedBookFormatEntity
 import com.example.data.local.RecentSearchEntity
 import com.example.data.provider.SourcePreset
 import com.example.data.provider.VerifiedSourceRegistry
 import com.example.data.repository.DownloadStatus
 import com.example.data.repository.DownloadTaskInfo
+import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -40,11 +50,13 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
@@ -84,6 +96,7 @@ data class FilterDraft(
   }
 }
 
+@Immutable
 data class DiscoverUiState(
   val exploreMode: ExploreMode = ExploreMode.ALL,
   val selectedLibraryCategory: LibraryCategory? = null,
@@ -125,6 +138,10 @@ data class DiscoverUiState(
   val providerStatuses: List<ProviderStatus> = emptyList(),
   val liveSuggestions: LiveSuggestionsPayload = LiveSuggestionsPayload(),
   val errorMessage: String? = null,
+  val filterConfig: IslamicContentFilterConfig = IslamicContentFilterConfig.DEFAULT,
+  val hiddenFilteredBooks: List<ContentFilterCandidate> = emptyList(),
+  val hiddenFilteredCount: Int = 0,
+  val markedRestrictedBookIds: Set<String> = emptySet(),
 ) {
   fun toFilterDraft(): FilterDraft =
     FilterDraft(
@@ -162,9 +179,16 @@ class DiscoverViewModel(
 
   val downloadTasks: StateFlow<Map<String, DownloadTaskInfo>> = downloadRepo.tasks
 
+  val formatDownloadTasks: StateFlow<Map<String, DownloadTaskInfo>> = downloadRepo.formatTasks
+
   val downloadedBooksById: StateFlow<Map<String, DownloadedBookEntity>> =
     downloadRepo.downloadedBooks
       .map { list -> list.associateBy { it.bookId } }
+      .stateIn(stateFlowScope, SharingStarted.WhileSubscribed(5000), emptyMap())
+
+  val downloadedFormatsByBook: StateFlow<Map<String, List<DownloadedBookFormatEntity>>> =
+    downloadRepo.downloadedFormats
+      .map { list -> list.groupBy { it.bookId } }
       .stateIn(stateFlowScope, SharingStarted.WhileSubscribed(5000), emptyMap())
 
   val downloadedIds: StateFlow<Set<String>> =
@@ -187,6 +211,18 @@ class DiscoverViewModel(
       .map { it.disabledProviderIds }
       .stateIn(stateFlowScope, SharingStarted.WhileSubscribed(5000), emptySet())
 
+  val filterConfig: StateFlow<IslamicContentFilterConfig> =
+    prefs.appPreferences
+      .map { it.toIslamicFilterConfig() }
+      .distinctUntilChanged()
+      .stateIn(stateFlowScope, SharingStarted.WhileSubscribed(5000), IslamicContentFilterConfig.DEFAULT)
+
+  @Volatile private var currentFilterConfig: IslamicContentFilterConfig = IslamicContentFilterConfig.DEFAULT
+  private val rawLock = Any()
+  private var rawCombinedExact: List<BookItem> = emptyList()
+  private var rawCombinedBroader: List<BookItem> = emptyList()
+  private var rawLiveSuggestions: LiveSuggestionsPayload = LiveSuggestionsPayload()
+
   private val _pendingAutoOpenBookId = MutableStateFlow<String?>(null)
   val pendingAutoOpenBookId: StateFlow<String?> = _pendingAutoOpenBookId.asStateFlow()
 
@@ -195,9 +231,145 @@ class DiscoverViewModel(
   private val _compareBooks = MutableStateFlow<List<BookItem>>(emptyList())
   val compareBooks: StateFlow<List<BookItem>> = _compareBooks.asStateFlow()
 
-  val availableProviders: List<ProviderDescriptor> = searchRepo.getProviders()
+  val availableProviders: List<ProviderDescriptor> by lazy { searchRepo.getProviders() }
+
+  private val providerMap: Map<String, ProviderDescriptor> by lazy { availableProviders.associateBy { it.id } }
+
+  val providersByCategory: Map<LibraryCategory, List<ProviderDescriptor>> by lazy {
+    val map = LinkedHashMap<LibraryCategory, MutableList<ProviderDescriptor>>(LibraryCategory.entries.size)
+    for (cat in LibraryCategory.entries) {
+      map[cat] = ArrayList()
+    }
+    for (provider in availableProviders) {
+      for (cat in provider.categories) {
+        map[cat]?.add(provider)
+      }
+    }
+    map
+  }
+
+  private val _providersByCategoryState =
+    MutableStateFlow<Map<LibraryCategory, List<ProviderDescriptor>>>(emptyMap())
+  val providersByCategoryState: StateFlow<Map<LibraryCategory, List<ProviderDescriptor>>> =
+    _providersByCategoryState.asStateFlow()
+
+  private val categoryMemoLock = Any()
+  private var categoryMemoConfig: IslamicContentFilterConfig? = null
+  private val categoryBookMemo = LinkedHashMap<String, Triple<Boolean, String, List<LibraryCategory>>>(300)
+
+  val categoryBookCounts: StateFlow<Map<LibraryCategory, Int>> =
+    combine(
+      container.libraryDao.observeCachedBookCountMeta().debounce(40L),
+      downloadRepo.downloadedBooks.debounce(40L),
+      filterConfig,
+    ) { cached, downloaded, cfg ->
+      val counts = LibraryCategory.entries.associateWith { LinkedHashSet<String>() }
+      synchronized(categoryMemoLock) {
+        if (categoryMemoConfig != cfg || categoryBookMemo.size > 600) {
+          categoryBookMemo.clear()
+          categoryMemoConfig = cfg
+        }
+      }
+      fun classifyAndAccumulate(
+        bookId: String,
+        title: String,
+        authorsStr: String,
+        subjectsStr: String,
+        language: String,
+        providerId: String,
+      ) {
+        val memoKey = "$bookId|$providerId|$language|$subjectsStr"
+        val cachedOutcome = synchronized(categoryMemoLock) { categoryBookMemo[memoKey] }
+        val (hidden, dedupKey, matchedCats) =
+          if (cachedOutcome != null) {
+            cachedOutcome
+          } else {
+            val item =
+              BookItem(
+                id = bookId,
+                providerId = providerId,
+                providerName = providerMap[providerId]?.name ?: providerId,
+                tier = ProviderTier.FREE,
+                title = title,
+                authors = authorsStr.split(",").map { it.trim() }.filter { it.isNotBlank() },
+                subjects = subjectsStr.split('|', ',').map { it.trim() }.filter { it.isNotBlank() },
+                language = language,
+              )
+            if (IslamicContentFilter.classify(item, cfg).shouldHideInDiscovery(cfg)) {
+              Triple(true, "", emptyList())
+            } else {
+              val matched = linkedSetOf<LibraryCategory>()
+              providerMap[providerId]?.categories?.let { matched += it }
+              HomeCategoryClassifier.classifyTopics(item).forEach { topic ->
+                when (topic) {
+                  HomeCategoryId.MATHEMATICS -> matched += LibraryCategory.MATH_STATS
+                  HomeCategoryId.CS_PROGRAMMING -> matched += LibraryCategory.CS_PROGRAMMING
+                  HomeCategoryId.ENGINEERING_TECH, HomeCategoryId.PHYSICS -> matched += LibraryCategory.SCIENCE_ENGINEERING
+                  HomeCategoryId.LITERATURE_NOVELS -> matched += LibraryCategory.LITERATURE_PUBLIC_DOMAIN
+                  HomeCategoryId.HISTORY, HomeCategoryId.PHILOSOPHY -> matched += LibraryCategory.HISTORY_HUMANITIES
+                  HomeCategoryId.ISLAMIC_STUDIES -> matched += LibraryCategory.ISLAMIC_HERITAGE
+                  HomeCategoryId.PSYCHOLOGY, HomeCategoryId.LANGUAGES -> matched += LibraryCategory.ACADEMIC_RESEARCH
+                  else -> Unit
+                }
+              }
+              when (language.lowercase().take(2)) {
+                "ar" -> matched += LibraryCategory.ARABIC_LIBRARIES
+                "fr" -> matched += LibraryCategory.FRENCH_LIBRARIES
+                "en" -> matched += LibraryCategory.ENGLISH_LIBRARIES
+              }
+              if (matched.isEmpty()) matched += LibraryCategory.GENERAL_MULTIDISCIPLINARY
+              Triple(false, item.dedupKey, matched.toList())
+            }.also { outcome ->
+              synchronized(categoryMemoLock) {
+                if (categoryBookMemo.size <= 600) {
+                  categoryBookMemo[memoKey] = outcome
+                }
+              }
+            }
+          }
+        if (hidden) return
+        matchedCats.forEach { cat -> counts[cat]?.add(dedupKey) }
+      }
+      cached.forEach { c ->
+        classifyAndAccumulate(c.bookId, c.title, c.authors, c.subjects, c.language, c.providerId)
+      }
+      downloaded.forEach { d ->
+        classifyAndAccumulate(d.bookId, d.title, d.authors, d.subjects, d.language, d.providerId)
+      }
+      counts.mapValues { it.value.size }
+    }
+      .distinctUntilChanged()
+      .flowOn(Dispatchers.Default)
+      .stateIn(stateFlowScope, SharingStarted.WhileSubscribed(5000), emptyMap())
+
+  private val userSearchSignals: StateFlow<UserSearchSignals> =
+    combine(
+      prefs.appPreferences,
+      downloadRepo.downloadedBooks,
+      collectionsRepo.favorites,
+    ) { appPrefs, localBooks, favBooks ->
+      UserSearchSignals(
+        preferredLanguages = setOf(appPrefs.appLanguage.code),
+        preferredSubjects =
+          (appPrefs.preferredCategories + localBooks.flatMap { it.subjects.split("|") })
+            .map { SearchTextNormalizer.normalize(it) }
+            .filter { it.length >= 3 }
+            .toSet(),
+        favoriteAuthors =
+          (localBooks.flatMap { it.authors.split(",") } + favBooks.flatMap { it.authors.split(",") })
+            .map { SearchTextNormalizer.normalize(it) }
+            .filter { it.length >= 3 }
+            .toSet(),
+        downloadedBookIds = localBooks.map { it.bookId }.toSet(),
+      )
+    }
+      .flowOn(Dispatchers.Default)
+      .stateIn(stateFlowScope, SharingStarted.WhileSubscribed(5000), UserSearchSignals())
 
   private val debouncedQueryFlow = MutableStateFlow("")
+  @Volatile private var lastExplicitSearchTerm: String? = null
+  private val searchGenerationId = AtomicLong(0L)
+  private val resortGenerationId = AtomicLong(0L)
   private var activeSearchJob: Job? = null
   private var suggestionJob: Job? = null
 
@@ -205,11 +377,12 @@ class DiscoverViewModel(
     viewModelScope.launch {
       debouncedQueryFlow
         .drop(1)
-        .debounce(380L)
+        .debounce(280L)
         .map { it.trim() }
         .filter { it.isNotBlank() }
         .distinctUntilChanged()
         .collect { term ->
+          if (term == lastExplicitSearchTerm) return@collect
           executeSearch(page = 1, forceRefresh = false, overrideQuery = term)
         }
     }
@@ -224,6 +397,15 @@ class DiscoverViewModel(
           autoOpenTargetBookId = null
         }
       }
+    }
+    viewModelScope.launch(Dispatchers.Default) {
+      filterConfig.collect { nextConfig ->
+        currentFilterConfig = nextConfig
+        reapplyDiscoverContentFilter(nextConfig)
+      }
+    }
+    viewModelScope.launch(Dispatchers.Default) {
+      _providersByCategoryState.value = providersByCategory
     }
     // Load local cached suggestions only — ZERO network requests at initialization
     refreshLiveSuggestions("")
@@ -278,6 +460,13 @@ class DiscoverViewModel(
 
   fun openLibraryCategory(category: LibraryCategory) {
     cancelSearch()
+    viewModelScope.launch(Dispatchers.IO) {
+      prefs.recordCategoryExploreSignal(category.name)
+    }
+    synchronized(rawLock) {
+      rawCombinedExact = emptyList()
+      rawCombinedBroader = emptyList()
+    }
     _uiState.update {
       it.copy(
         selectedLibraryCategory = category,
@@ -299,10 +488,17 @@ class DiscoverViewModel(
         isPreSearchMode = false,
       )
     }
+    viewModelScope.launch(Dispatchers.Default) {
+      reapplyDiscoverContentFilter(currentFilterConfig)
+    }
   }
 
   fun exitLibraryCategory() {
     cancelSearch()
+    synchronized(rawLock) {
+      rawCombinedExact = emptyList()
+      rawCombinedBroader = emptyList()
+    }
     _uiState.update {
       it.copy(
         selectedLibraryCategory = null,
@@ -323,6 +519,9 @@ class DiscoverViewModel(
         selectedProviderIds = emptySet(),
         isPreSearchMode = false,
       )
+    }
+    viewModelScope.launch(Dispatchers.Default) {
+      reapplyDiscoverContentFilter(currentFilterConfig)
     }
   }
 
@@ -423,6 +622,9 @@ class DiscoverViewModel(
   }
 
   fun onQueryChange(newText: String) {
+    if (newText.trim() != lastExplicitSearchTerm) {
+      lastExplicitSearchTerm = null
+    }
     _uiState.update {
       it.copy(
         queryText = newText,
@@ -430,7 +632,7 @@ class DiscoverViewModel(
         isPreSearchMode = newText.isEmpty(),
       )
     }
-    refreshLiveSuggestions(newText)
+    refreshLiveSuggestions(newText, debounceMs = if (newText.isBlank()) 0L else 140L)
     debouncedQueryFlow.value = newText
   }
 
@@ -439,6 +641,8 @@ class DiscoverViewModel(
     if (target.isBlank() && _uiState.value.selectedProviderIds.isEmpty() && _uiState.value.categoryFilter.isBlank()) {
       return
     }
+    lastExplicitSearchTerm = target
+    debouncedQueryFlow.value = target
     _uiState.update {
       it.copy(
         queryText = target,
@@ -446,7 +650,7 @@ class DiscoverViewModel(
         isPreSearchMode = false,
       )
     }
-    refreshLiveSuggestions(target)
+    refreshLiveSuggestions(target, debounceMs = 0L)
     executeSearch(page = 1, forceRefresh = true, overrideQuery = target, bypassCorrectionOverride = false)
   }
 
@@ -479,6 +683,7 @@ class DiscoverViewModel(
   }
 
   fun cancelSearch() {
+    searchGenerationId.incrementAndGet()
     activeSearchJob?.cancel()
     activeSearchJob = null
     _uiState.update {
@@ -578,9 +783,68 @@ class DiscoverViewModel(
   }
 
   fun updateSortOption(sort: SortOption) {
+    val snap = _uiState.value
+    if (snap.sortOption == sort) return
     _uiState.update { it.copy(sortOption = sort) }
-    if (_uiState.value.hasSearchedOnce || _uiState.value.queryText.isNotBlank()) {
+    val hasRaw = synchronized(rawLock) { rawCombinedExact.isNotEmpty() || rawCombinedBroader.isNotEmpty() }
+    if (hasRaw) {
+      resortCurrentResultsInMemory(sort)
+    }
+    val needsNetworkResync = !hasRaw || snap.hasMore || snap.currentPage > 1
+    if (needsNetworkResync && (snap.hasSearchedOnce || snap.queryText.isNotBlank())) {
       executeSearch(page = 1, forceRefresh = false)
+    }
+  }
+
+  private fun resortCurrentResultsInMemory(sort: SortOption) {
+    val gen = resortGenerationId.incrementAndGet()
+    viewModelScope.launch(Dispatchers.Default) {
+      val snapshot = _uiState.value
+      val (rawExact, rawBroader) =
+        synchronized(rawLock) {
+          Pair(rawCombinedExact, rawCombinedBroader)
+        }
+      val combined = BookIdentityHelper.stabilizeBookList(rawExact + rawBroader, mergeSameItems = true)
+      if (combined.isEmpty() || gen != resortGenerationId.get()) return@launch
+      val query =
+        SearchQuery(
+          query = snapshot.effectiveQuery.ifBlank { snapshot.queryText },
+          field = snapshot.searchField,
+          language = snapshot.languageFilter,
+          formatFilter = snapshot.formatFilter,
+          availabilityFilter = snapshot.availabilityFilter,
+          yearFilter = snapshot.yearFilter,
+          providerIds = snapshot.selectedProviderIds,
+          priceFilter = snapshot.priceFilter,
+          sortOption = sort,
+          categoryFilter = snapshot.categoryFilter,
+          authorFilter = snapshot.authorFilter,
+          libraryCategoryId = snapshot.selectedLibraryCategory?.id,
+          accessTypeFilter = snapshot.accessTypeFilter,
+          bypassCorrection = snapshot.bypassCorrection,
+        )
+      val partitioned = SearchRanker.rankAndPartition(combined, query)
+      val sortedExact =
+        SearchRanker.sortSubsetByOption(
+          subset = partitioned.exactMatches,
+          sortOption = sort,
+          evaluations = partitioned.evaluations,
+        )
+      val sortedBroader =
+        if (sortedExact.size >= 5) emptyList()
+        else {
+          SearchRanker.sortSubsetByOption(
+            subset = partitioned.broaderResults,
+            sortOption = sort,
+            evaluations = partitioned.evaluations,
+          )
+        }
+      if (gen != resortGenerationId.get()) return@launch
+      synchronized(rawLock) {
+        rawCombinedExact = sortedExact
+        rawCombinedBroader = sortedBroader
+      }
+      reapplyDiscoverContentFilter(currentFilterConfig)
     }
   }
 
@@ -627,12 +891,18 @@ class DiscoverViewModel(
     _compareBooks.value = emptyList()
   }
 
-  fun findSimilarForBook(book: BookItem): List<BookItem> =
-    RecommendationEngine.findSimilarBooks(
+  fun findSimilarForBook(book: BookItem): List<BookItem> {
+    val cfg = currentFilterConfig
+    val pool =
+      (_uiState.value.books + container.getKnownBooksPool())
+        .distinctBy { it.id }
+        .filterNot { IslamicContentFilter.classify(it, cfg).shouldHideInDiscovery(cfg) }
+    return RecommendationEngine.findSimilarBooks(
       target = book,
-      pool = (_uiState.value.books + container.getKnownBooksPool()).distinctBy { it.id },
+      pool = pool,
       limit = 6,
     )
+  }
 
   fun startDownload(book: BookItem, option: BookDownloadOption) {
     container.rememberBook(book)
@@ -651,26 +921,177 @@ class DiscoverViewModel(
 
   fun pauseDownload(bookId: String) = downloadRepo.pauseDownload(bookId)
 
+  fun pauseFormatDownload(bookId: String, format: String) =
+    downloadRepo.pauseDownloadFormat(bookId, format)
+
   fun resumeDownload(bookId: String) = downloadRepo.resumeDownload(bookId)
+
+  fun resumeFormatDownload(bookId: String, format: String) =
+    downloadRepo.resumeDownloadFormat(bookId, format)
 
   fun cancelDownload(bookId: String) {
     if (autoOpenTargetBookId == bookId) autoOpenTargetBookId = null
     downloadRepo.cancelDownload(bookId)
   }
 
+  fun cancelFormatDownload(bookId: String, format: String) {
+    if (autoOpenTargetBookId == bookId) autoOpenTargetBookId = null
+    downloadRepo.cancelDownloadFormat(bookId, format)
+  }
+
   fun retryDownload(bookId: String) = downloadRepo.retryDownload(bookId)
+
+  fun retryFormatDownload(bookId: String, format: String) =
+    downloadRepo.retryDownloadFormat(bookId, format)
 
   fun rememberBook(book: BookItem) = container.rememberBook(book)
 
-  private fun refreshLiveSuggestions(input: String) {
+  fun setBookFilterOverride(
+    bookId: String,
+    allowed: Boolean,
+  ) {
+    viewModelScope.launch { prefs.setBookFilterOverride(bookId, allowed) }
+  }
+
+  fun clearBookFilterOverrides() {
+    viewModelScope.launch { prefs.clearBookFilterOverrides() }
+  }
+
+  fun deleteDownloadedBookSafe(entity: DownloadedBookEntity) {
+    viewModelScope.launch { downloadRepo.deleteDownloadedBook(entity) }
+  }
+
+  private fun refreshLiveSuggestions(input: String, debounceMs: Long = 0L) {
     suggestionJob?.cancel()
     suggestionJob =
       viewModelScope.launch(Dispatchers.Default) {
+        if (debounceMs > 0L) delay(debounceMs)
         val recent = recentSearches.value
         val payload = searchRepo.buildLiveSuggestions(input, recent)
         container.rememberBooks(payload.matchingCachedBooks)
-        _uiState.update { it.copy(liveSuggestions = payload) }
+        synchronized(rawLock) {
+          rawLiveSuggestions = payload
+        }
+        reapplyDiscoverContentFilter(currentFilterConfig)
       }
+  }
+
+  private data class DiscoverFilterOutcome(
+    val visibleExact: List<BookItem>,
+    val visibleBroader: List<BookItem>,
+    val payload: LiveSuggestionsPayload,
+    val reviewCandidates: List<ContentFilterCandidate>,
+    val hiddenCount: Int,
+    val markedBookIds: Set<String>,
+  )
+
+  private fun filterDiscoverSuggestions(
+    payload: LiveSuggestionsPayload,
+    config: IslamicContentFilterConfig,
+    dlMap: Map<String, DownloadedBookEntity>,
+  ): DiscoverFilterOutcome =
+    computeDiscoverFilterOutcome(
+      rawExact = emptyList(),
+      rawBroader = emptyList(),
+      rawSug = payload,
+      config = config,
+      dlMap = dlMap,
+    )
+
+  private fun computeDiscoverFilterOutcome(
+    rawExact: List<BookItem>,
+    rawBroader: List<BookItem>,
+    rawSug: LiveSuggestionsPayload,
+    config: IslamicContentFilterConfig,
+    dlMap: Map<String, DownloadedBookEntity>,
+  ): DiscoverFilterOutcome {
+    val reviewMap = LinkedHashMap<String, ContentFilterCandidate>()
+    val markedIds = LinkedHashSet<String>()
+    val hiddenTitles = HashSet<String>()
+
+    fun processList(items: List<BookItem>): List<BookItem> =
+      items.filter { book ->
+        val cls = IslamicContentFilter.classify(book, config)
+        if (cls.shouldShowMarkedBadge(config)) {
+          markedIds.add(book.id)
+        }
+        if (cls.isFlaggedByConfig || cls.isOverridden) {
+          reviewMap.putIfAbsent(
+            book.id,
+            ContentFilterCandidate(book = book, classification = cls, downloadedEntity = dlMap[book.id]),
+          )
+        }
+        val hide = cls.shouldHideInDiscovery(config)
+        if (hide) hiddenTitles.add(book.title)
+        !hide
+      }
+
+    val visibleExact = processList(rawExact)
+    val visibleBroader = processList(rawBroader)
+    val visibleSugBooks = processList(rawSug.matchingCachedBooks)
+    val filteredPayload =
+      rawSug.copy(
+        matchingCachedBooks = visibleSugBooks,
+        matchingTitles = rawSug.matchingTitles.filterNot { it in hiddenTitles },
+      )
+    val reviewList = reviewMap.values.toList()
+    val hiddenCount = reviewList.count { it.classification.shouldHideInDiscovery(config) }
+    return DiscoverFilterOutcome(
+      visibleExact = visibleExact,
+      visibleBroader = visibleBroader,
+      payload = filteredPayload,
+      reviewCandidates = reviewList,
+      hiddenCount = hiddenCount,
+      markedBookIds = markedIds,
+    )
+  }
+
+  private fun reapplyDiscoverContentFilter(config: IslamicContentFilterConfig) {
+    val (exactSnapshot, broaderSnapshot, sugSnapshot) =
+      synchronized(rawLock) {
+        Triple(rawCombinedExact, rawCombinedBroader, rawLiveSuggestions)
+      }
+    val dlMap = downloadedBooksById.value
+    _uiState.update { state ->
+      val hasRawResults = exactSnapshot.isNotEmpty() || broaderSnapshot.isNotEmpty()
+      val effectiveRawExact =
+        when {
+          hasRawResults -> exactSnapshot
+          state.exactMatches.isNotEmpty() || state.broaderResults.isNotEmpty() -> state.exactMatches
+          else -> state.books
+        }
+      val effectiveRawBroader =
+        if (hasRawResults) {
+          broaderSnapshot
+        } else {
+          state.broaderResults
+        }
+      val outcome =
+        computeDiscoverFilterOutcome(
+          rawExact = effectiveRawExact,
+          rawBroader = effectiveRawBroader,
+          rawSug = sugSnapshot,
+          config = config,
+          dlMap = dlMap,
+        )
+      val visibleBooks = outcome.visibleExact + outcome.visibleBroader
+      state.copy(
+        books = visibleBooks,
+        exactMatches = outcome.visibleExact,
+        broaderResults = outcome.visibleBroader,
+        liveSuggestions = outcome.payload,
+        noExactMatchesFound =
+          state.hasSearchedOnce &&
+            !state.isLoading &&
+            !state.isStreamingPartial &&
+            outcome.visibleExact.isEmpty() &&
+            state.originalQuery.isNotBlank(),
+        filterConfig = config,
+        hiddenFilteredBooks = outcome.reviewCandidates,
+        hiddenFilteredCount = outcome.hiddenCount,
+        markedRestrictedBookIds = outcome.markedBookIds,
+      )
+    }
   }
 
   private fun executeSearch(
@@ -679,10 +1100,12 @@ class DiscoverViewModel(
     overrideQuery: String? = null,
     bypassCorrectionOverride: Boolean? = null,
   ) {
+    val myGeneration = searchGenerationId.incrementAndGet()
     activeSearchJob?.cancel()
     activeSearchJob =
-      viewModelScope.launch {
+      viewModelScope.launch(Dispatchers.Default) {
         try {
+          container.beginUserSearch()
           val snapshot = _uiState.value
           val term = (overrideQuery ?: snapshot.queryText).trim()
           val effectiveBypass = bypassCorrectionOverride ?: snapshot.bypassCorrection
@@ -691,12 +1114,14 @@ class DiscoverViewModel(
             snapshot.categoryFilter.isBlank() &&
             snapshot.authorFilter.isBlank()
           ) {
-            _uiState.update {
-              it.copy(
-                isLoading = false,
-                isStreamingPartial = false,
-                isLoadingMore = false,
-              )
+            if (myGeneration == searchGenerationId.get()) {
+              _uiState.update {
+                it.copy(
+                  isLoading = false,
+                  isStreamingPartial = false,
+                  isLoadingMore = false,
+                )
+              }
             }
             return@launch
           }
@@ -709,6 +1134,7 @@ class DiscoverViewModel(
               }
             }
 
+          if (myGeneration != searchGenerationId.get()) return@launch
           if (page == 1) {
             _uiState.update {
               it.copy(
@@ -734,23 +1160,7 @@ class DiscoverViewModel(
             }
 
           val appPrefs = prefs.getCurrentAppPreferences()
-          val localBooks = downloadRepo.downloadedBooks.first()
-          val favBooks = collectionsRepo.favorites.first()
-          val signals =
-            UserSearchSignals(
-              preferredLanguages = setOf(appPrefs.appLanguage.code),
-              preferredSubjects =
-                (appPrefs.preferredCategories + localBooks.flatMap { it.subjects.split("|") })
-                  .map { SearchTextNormalizer.normalize(it) }
-                  .filter { it.length >= 3 }
-                  .toSet(),
-              favoriteAuthors =
-                (localBooks.flatMap { it.authors.split(",") } + favBooks.flatMap { it.authors.split(",") })
-                  .map { SearchTextNormalizer.normalize(it) }
-                  .filter { it.length >= 3 }
-                  .toSet(),
-              downloadedBookIds = localBooks.map { it.bookId }.toSet(),
-            )
+          val signals = userSearchSignals.first()
 
           val query =
             SearchQuery(
@@ -781,21 +1191,47 @@ class DiscoverViewModel(
             downloadedIds = signals.downloadedBookIds,
             searchAllLibraries = snapshot.searchAllLibraries,
           ).collect { response ->
+            if (myGeneration != searchGenerationId.get()) return@collect
+            val (prevRawExact, prevRawBroader, sugSnapshot) =
+              synchronized(rawLock) {
+                Triple(rawCombinedExact, rawCombinedBroader, rawLiveSuggestions)
+              }
             val combinedExact =
-              if (page == 1) response.exactMatches
-              else (snapshot.exactMatches + response.exactMatches).distinctBy { it.dedupKey }
+              if (page == 1) BookIdentityHelper.stabilizeBookList(response.exactMatches, mergeSameItems = true)
+              else BookIdentityHelper.stabilizeBookList(prevRawExact + response.exactMatches, mergeSameItems = true)
+            val exactIds = combinedExact.mapTo(HashSet(combinedExact.size)) { it.id }
+            val exactDedupKeys = combinedExact.mapTo(HashSet(combinedExact.size)) { it.dedupKey }
             val combinedBroader =
               if (combinedExact.size >= 5) {
                 emptyList()
-              } else if (page == 1) {
-                response.broaderResults
               } else {
-                (snapshot.broaderResults + response.broaderResults)
-                  .distinctBy { it.dedupKey }
-                  .filterNot { b -> combinedExact.any { it.dedupKey == b.dedupKey } }
+                val rawBroaderCandidates =
+                  (if (page == 1) response.broaderResults else prevRawBroader + response.broaderResults)
+                    .filterNot { b -> b.id in exactIds || b.dedupKey in exactDedupKeys }
+                BookIdentityHelper.stabilizeBookList(
+                  items = rawBroaderCandidates,
+                  usedIdsSeed = exactIds,
+                  mergeSameItems = true,
+                )
               }
             val combinedBooks = combinedExact + combinedBroader
             container.rememberBooks(combinedBooks)
+            if (myGeneration != searchGenerationId.get()) return@collect
+            synchronized(rawLock) {
+              rawCombinedExact = combinedExact
+              rawCombinedBroader = combinedBroader
+            }
+
+            val cfg = currentFilterConfig
+            val outcome =
+              computeDiscoverFilterOutcome(
+                rawExact = combinedExact,
+                rawBroader = combinedBroader,
+                rawSug = sugSnapshot,
+                config = cfg,
+                dlMap = downloadedBooksById.value,
+              )
+            val visibleBooks = outcome.visibleExact + outcome.visibleBroader
 
             val allFailed =
               !response.isPartial &&
@@ -803,27 +1239,33 @@ class DiscoverViewModel(
                 response.providerStatuses.isNotEmpty() &&
                 response.providerStatuses.all { it.resultCount == 0 && it.message.isNotBlank() }
 
+            if (myGeneration != searchGenerationId.get()) return@collect
             _uiState.update {
               it.copy(
-                isLoading = response.isPartial && combinedBooks.isEmpty(),
+                isLoading = response.isPartial && visibleBooks.isEmpty(),
                 isStreamingPartial = response.isPartial,
                 isRevalidating = response.revalidating,
                 isLoadingMore = false,
                 currentPage = page,
-                books = combinedBooks,
-                exactMatches = combinedExact,
-                broaderResults = combinedBroader,
+                books = visibleBooks,
+                exactMatches = outcome.visibleExact,
+                broaderResults = outcome.visibleBroader,
+                liveSuggestions = outcome.payload,
                 originalQuery = response.originalQuery,
                 effectiveQuery = response.effectiveQuery,
                 spellingSuggestion = response.spellingSuggestion,
                 autoAppliedCorrection = response.autoAppliedCorrection,
-                noExactMatchesFound = !response.isPartial && combinedExact.isEmpty() && response.originalQuery.isNotBlank(),
+                noExactMatchesFound = !response.isPartial && outcome.visibleExact.isEmpty() && response.originalQuery.isNotBlank(),
                 providerStatuses = response.providerStatuses,
                 completedSourcesCount = response.providerStatuses.size,
                 targetSourcesCount = response.targetProviderCount,
                 fromCache = response.fromCache,
                 elapsedMs = response.elapsedMs,
                 hasMore = response.hasMore,
+                filterConfig = cfg,
+                hiddenFilteredBooks = outcome.reviewCandidates,
+                hiddenFilteredCount = outcome.hiddenCount,
+                markedRestrictedBookIds = outcome.markedBookIds,
                 errorMessage =
                   if (allFailed && !isOnline.value) {
                     "You are offline and no cached results exist for this query."
@@ -836,17 +1278,28 @@ class DiscoverViewModel(
         } catch (c: CancellationException) {
           throw c
         } catch (t: Throwable) {
-          _uiState.update {
-            it.copy(
-              isLoading = false,
-              isStreamingPartial = false,
-              isRevalidating = false,
-              isLoadingMore = false,
-              errorMessage = t.localizedMessage ?: "Search failed.",
-            )
+          if (myGeneration == searchGenerationId.get()) {
+            _uiState.update {
+              it.copy(
+                isLoading = false,
+                isStreamingPartial = false,
+                isRevalidating = false,
+                isLoadingMore = false,
+                errorMessage = t.localizedMessage ?: "Search failed.",
+              )
+            }
           }
+        } finally {
+          container.endUserSearch()
         }
       }
+  }
+
+  fun recordBookOpened(book: BookItem) {
+    container.rememberBook(book)
+    viewModelScope.launch(Dispatchers.IO) {
+      prefs.recordBookViewSignal(book)
+    }
   }
 
   class Factory(private val container: AppContainer) : ViewModelProvider.Factory {

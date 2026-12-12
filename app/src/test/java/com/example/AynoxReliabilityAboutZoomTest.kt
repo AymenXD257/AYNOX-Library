@@ -24,6 +24,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeRight
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
@@ -78,7 +79,7 @@ import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowNetworkCapabilities
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [36])
+@Config(sdk = [36], qualifiers = "w411dp-h915dp")
 class AynoxReliabilityAboutZoomTest {
 
   @get:Rule
@@ -294,9 +295,12 @@ class AynoxReliabilityAboutZoomTest {
     composeRule.onNodeWithTag("about_brand_logo").assertIsDisplayed()
     composeRule.onNodeWithTag("about_version_badge").assertTextContains(BuildConfig.VERSION_NAME, substring = true)
     composeRule.onNodeWithTag("about_features_section").assertIsDisplayed()
+    composeRule.onNodeWithTag("about_scroll_list").performScrollToNode(hasTestTag("about_languages_section"))
     composeRule.onNodeWithTag("about_languages_section").assertIsDisplayed()
+    composeRule.onNodeWithTag("about_scroll_list").performScrollToNode(hasTestTag("about_privacy_section"))
     composeRule.onNodeWithTag("about_privacy_section").assertIsDisplayed()
 
+    composeRule.onNodeWithTag("about_scroll_list").performScrollToNode(hasTestTag("about_licenses_btn"))
     composeRule.onNodeWithTag("about_licenses_btn").performClick()
     composeRule.waitForIdle()
     composeRule.onNodeWithTag("about_licenses_dialog").assertIsDisplayed()
@@ -352,7 +356,7 @@ class AynoxReliabilityAboutZoomTest {
     }
     composeRule.waitForIdle()
     composeRule.onNodeWithText(FrenchStrings.aboutTitle).assertIsDisplayed()
-    composeRule.onNodeWithTag("about_screen").performScrollToNode(hasTestTag("about_licenses_btn"))
+    composeRule.onNodeWithTag("about_scroll_list").performScrollToNode(hasTestTag("about_licenses_btn"))
     composeRule.onNodeWithText(FrenchStrings.aboutLicensesBtnLabel).assertIsDisplayed()
   }
 
@@ -582,11 +586,11 @@ class AynoxReliabilityAboutZoomTest {
       composeRule.onNodeWithTag("reader_pdf_zoom_label").assertTextContains("100%", substring = true)
 
       composeRule.onNodeWithTag("reader_pdf_page_viewport").performTouchInput {
-        down(Offset(width * 0.15f, height * 0.5f))
-        moveBy(Offset(width * 0.7f, 0f))
-        up()
+        swipeRight(startX = width * 0.28f, endX = width * 0.86f, durationMillis = 180L)
       }
-      waitForConditionMain(2_500L, { "Arabic RTL 3D PageCurl flips to page 1 after zoom reset" }) {
+      composeRule.waitUntil(3_000L) {
+        composeRule.mainClock.advanceTimeBy(80L)
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(30L, TimeUnit.MILLISECONDS)
         vm.uiState.value.currentPdfPage == 1
       }
     } finally {

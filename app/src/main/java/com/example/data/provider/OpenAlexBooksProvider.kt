@@ -13,6 +13,7 @@ import com.example.core.model.SearchField
 import com.example.core.model.SearchQuery
 import com.example.core.model.SortOption
 import com.example.core.network.NetworkErrorMapper
+import com.example.core.network.executeCancellable
 import com.example.core.network.executeWithRetry
 import com.squareup.moshi.Json
 import com.squareup.moshi.JsonClass
@@ -46,7 +47,9 @@ data class OpenAlexWork(
   val authorships: List<OpenAlexAuthorship> = emptyList(),
   @Json(name = "open_access") val openAccess: OpenAlexOa? = null,
   @Json(name = "best_oa_location") val bestOaLocation: OpenAlexLocation? = null,
+  val locations: List<OpenAlexLocation> = emptyList(),
   val concepts: List<OpenAlexConcept> = emptyList(),
+  @Json(name = "cited_by_count") val citedByCount: Int? = null,
 )
 
 @JsonClass(generateAdapter = true)
@@ -67,8 +70,16 @@ data class OpenAlexOa(
 
 @JsonClass(generateAdapter = true)
 data class OpenAlexLocation(
+  @Json(name = "is_oa") val isOa: Boolean? = null,
   @Json(name = "pdf_url") val pdfUrl: String? = null,
   @Json(name = "landing_page_url") val landingPageUrl: String? = null,
+  val source: OpenAlexSource? = null,
+)
+
+@JsonClass(generateAdapter = true)
+data class OpenAlexSource(
+  val type: String? = null,
+  @Json(name = "display_name") val displayName: String? = null,
 )
 
 @JsonClass(generateAdapter = true)
@@ -136,12 +147,12 @@ class OpenAlexBooksProvider(
             when (query.sortOption) {
               SortOption.DATE_DESC -> builder.addQueryParameter("sort", "publication_year:desc")
               SortOption.TITLE_ASC -> builder.addQueryParameter("sort", "display_name:asc")
-              SortOption.POPULARITY -> builder.addQueryParameter("sort", "cited_by_count:desc")
+              SortOption.MOST_CITED, SortOption.POPULARITY -> builder.addQueryParameter("sort", "cited_by_count:desc")
               else -> builder.addQueryParameter("sort", "relevance_score:desc")
             }
 
             val req = Request.Builder().url(builder.build()).get().build()
-            client.newCall(req).execute().use { res ->
+            client.newCall(req).executeCancellable { res ->
               if (!res.isSuccessful) {
                 throw NetworkErrorMapper.fromHttpCode(res.code, descriptor.name)
               }
@@ -199,13 +210,32 @@ class OpenAlexBooksProvider(
   }
 
   private fun mapWork(work: OpenAlexWork): BookItem {
-    val pdfUrl = work.bestOaLocation?.pdfUrl ?: work.openAccess?.oaUrl?.takeIf { it.endsWith(".pdf", true) }
+    val candidateLocations =
+      buildList {
+        work.bestOaLocation?.let { add(it) }
+        work.locations.forEach { if (it.isOa != false) add(it) }
+      }
+    val preferredPdfUrl =
+      candidateLocations
+        .asSequence()
+        .mapNotNull { loc ->
+          val pdf = loc.pdfUrl?.trim()?.takeIf { it.startsWith("http") } ?: return@mapNotNull null
+          if (isBlockedWafPdfHost(pdf)) return@mapNotNull null
+          pdf to repositoryPreferenceScore(loc, pdf)
+        }
+        .sortedByDescending { it.second }
+        .map { it.first }
+        .firstOrNull()
+        ?: work.openAccess?.oaUrl?.trim()?.takeIf {
+          it.startsWith("http") && it.endsWith(".pdf", true) && !isBlockedWafPdfHost(it)
+        }
+
     val downloads =
-      if (!pdfUrl.isNullOrBlank()) {
+      if (!preferredPdfUrl.isNullOrBlank()) {
         listOf(
           BookDownloadOption(
             format = BookFormat.PDF,
-            url = pdfUrl,
+            url = preferredPdfUrl,
             mimeType = "application/pdf",
             label = "PDF",
           ),
@@ -217,6 +247,10 @@ class OpenAlexBooksProvider(
     val authors = work.authorships.mapNotNull { it.author?.displayName }.filter { it.isNotBlank() }
     val title = (work.title ?: work.displayName ?: "Open Access Book").trim()
     val shortId = work.id.substringAfterLast('/').ifBlank { title.hashCode().toString() }
+    val preview =
+      work.bestOaLocation?.landingPageUrl?.takeIf { it.startsWith("http") }
+        ?: candidateLocations.firstNotNullOfOrNull { it.landingPageUrl?.takeIf { u -> u.startsWith("http") } }
+        ?: work.openAccess?.oaUrl?.takeIf { it.startsWith("http") }
 
     return BookItem(
       id = "oa_$shortId",
@@ -229,11 +263,61 @@ class OpenAlexBooksProvider(
       language = work.language ?: "en",
       publishedDate = work.publicationYear?.toString(),
       downloadOptions = downloads,
-      previewUrl = work.bestOaLocation?.landingPageUrl ?: work.openAccess?.oaUrl,
+      previewUrl = preview,
       isFree = true,
       isDrmProtected = false,
-      accessLabel = if (downloads.isNotEmpty()) "Open Access • Free PDF" else "Open Access • Web",
+      accessLabel = if (downloads.isNotEmpty()) "Open Access • Repository PDF" else "Open Access • Web",
       license = "Open Access Academic Monograph",
+      citationsOrReadsCount = work.citedByCount?.takeIf { it > 0 },
+      citationsSource = if ((work.citedByCount ?: 0) > 0) "OpenAlex Citations" else null,
     )
+  }
+
+  private fun repositoryPreferenceScore(loc: OpenAlexLocation, pdfUrl: String): Int {
+    val host = runCatching { pdfUrl.toHttpUrl().host.lowercase() }.getOrDefault("")
+    val lower = pdfUrl.lowercase()
+    var score = 0
+    if (loc.source?.type.equals("repository", ignoreCase = true)) score += 60
+    if (OPEN_REPOSITORY_HOST_MARKERS.any { it in host || it in lower }) score += 50
+    if (lower.endsWith(".pdf")) score += 10
+    return score
+  }
+
+  private fun isBlockedWafPdfHost(url: String): Boolean {
+    val host = runCatching { url.toHttpUrl().host.lowercase() }.getOrDefault(url.lowercase())
+    return BLOCKED_WAF_PDF_HOSTS.any { host == it || host.endsWith(".$it") }
+  }
+
+  private companion object {
+    val BLOCKED_WAF_PDF_HOSTS =
+      setOf(
+        "dl.acm.org",
+        "biorxiv.org",
+        "medrxiv.org",
+        "sciencedirect.com",
+        "onlinelibrary.wiley.com",
+        "tandfonline.com",
+        "jstor.org",
+        "researchgate.net",
+        "academia.edu",
+      )
+
+    val OPEN_REPOSITORY_HOST_MARKERS =
+      listOf(
+        "arxiv.org",
+        "hal.science",
+        "archives-ouvertes.fr",
+        "zenodo.org",
+        "europepmc.org",
+        "ncbi.nlm.nih.gov/pmc",
+        "library.oapen.org",
+        "doabooks.org",
+        "osf.io",
+        "biblio.ugent.be",
+        "core.ac.uk",
+        "dspace",
+        "eprints",
+        "handle.net",
+      )
   }
 }

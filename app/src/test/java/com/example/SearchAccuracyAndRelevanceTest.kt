@@ -303,7 +303,14 @@ class SearchAccuracyAndRelevanceTest {
       )
 
     assertFalse("Irrelevant popular book must be dropped completely", ranked.any { it.id == "junk" })
-    assertEquals(listOf("exact", "prefix", "auth", "subj", "desc"), ranked.map { it.id })
+    assertEquals(listOf("exact", "prefix", "subj", "auth", "desc"), ranked.map { it.id })
+
+    val authorFieldRanked =
+      SearchRanker.rankBooks(
+        listOf(subjectOnly, authorMatch),
+        SearchQuery("Linear Algebra", field = com.example.core.model.SearchField.AUTHOR),
+      )
+    assertEquals(listOf("auth", "subj"), authorFieldRanked.map { it.id })
   }
 
   @Test
@@ -314,7 +321,7 @@ class SearchAccuracyAndRelevanceTest {
         moshi = moshi,
         opdsPremiumProvider = OpdsPremiumProvider(client) { OpdsServerConfig() },
       )
-    assertEquals(104, allProviders.size)
+    assertEquals(VerifiedSourceRegistry.TOTAL_SOURCE_COUNT, allProviders.size)
 
     val algebraFr =
       VerifiedSourceRegistry.selectRelevantProviders(allProviders, SearchQuery("algèbre 1")).map { it.descriptor.id }
@@ -332,6 +339,10 @@ class SearchAccuracyAndRelevanceTest {
     assertFalse("Arabic programming query should not select alquran_cloud", "alquran_cloud" in arProgSources)
     assertFalse("Arabic programming query should not select quranenc_api", "quranenc_api" in arProgSources)
     assertFalse("Arabic programming query should not select quran_com_v4", "quran_com_v4" in arProgSources)
+    assertFalse("Arabic programming query should not select quran_gading", "quran_gading" in arProgSources)
+    assertFalse("Arabic programming query should not select quran_tafseer_api", "quran_tafseer_api" in arProgSources)
+    assertFalse("Arabic programming query should not select quran_fawaz_editions", "quran_fawaz_editions" in arProgSources)
+    assertFalse("Arabic programming query should not select equran_id_v2", "equran_id_v2" in arProgSources)
 
     val khaldunSources =
       VerifiedSourceRegistry.selectRelevantProviders(allProviders, SearchQuery("مقدمة ابن خلدون")).map { it.descriptor.id }

@@ -22,6 +22,7 @@ import com.example.data.local.ReadingDirectionMode
 import com.example.data.local.TranslationDisplayMode
 import com.example.data.local.TranslationVisibilityMode
 import com.example.data.repository.PassageAiMode
+import com.example.reader.BookPaginationHelper
 import com.example.reader.EpubParser
 import com.example.reader.InBookSearchMatch
 import com.example.reader.ParsedBookDocument
@@ -33,6 +34,8 @@ import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -104,6 +107,7 @@ class ReaderViewModel(
   private val initialParagraph: Int = -1,
   private val initialPdfPage: Int = -1,
   private val pdfEngineFactory: (File) -> PdfReaderEngine = { file -> PdfReaderEngine(file, container.appContext) },
+  private val preferredFormat: String = "",
 ) : ViewModel() {
 
   private val readerRepo = container.readerRepository
@@ -156,8 +160,13 @@ class ReaderViewModel(
   private val _pdfPageText = MutableStateFlow<String?>(null)
   val pdfPageText: StateFlow<String?> = _pdfPageText.asStateFlow()
 
+  private val initialDisplayMetrics = container.appContext.resources.displayMetrics
   private var pdfEngine: PdfReaderEngine? = null
-  private var pdfViewportWidthPx: Int = 1080
+  private var pdfViewportWidthPx: Int = initialDisplayMetrics.widthPixels.coerceIn(480, 1180)
+  @Volatile private var textViewportWidthDp: Float =
+    (initialDisplayMetrics.widthPixels / initialDisplayMetrics.density.coerceAtLeast(1f)).coerceIn(300f, 900f)
+  @Volatile private var textViewportHeightDp: Float =
+    ((initialDisplayMetrics.heightPixels / initialDisplayMetrics.density.coerceAtLeast(1f)) - 140f).coerceIn(360f, 1200f)
   private var pdfRenderDebounceJob: Job? = null
   private var pdfZoomPersistJob: Job? = null
   private val pdfPageTextCache =
@@ -167,6 +176,8 @@ class ReaderViewModel(
   private val sessionStartMs = System.currentTimeMillis()
   private var pagesOrSlicesViewed = 1
   private var sessionLogged = false
+  private val readerSessionId = java.util.UUID.randomUUID().toString()
+  @Volatile private var activeFormatName: String = preferredFormat.trim().uppercase()
 
   init {
     loadBook()
@@ -176,53 +187,112 @@ class ReaderViewModel(
     viewModelScope.launch {
       _uiState.update { it.copy(isLoading = true, errorMessage = null) }
       try {
-        val entity =
-          readerRepo.getBook(bookId)
-            ?: error("Book is not registered in offline library.")
-        val file = File(entity.localFilePath)
-        if (!file.exists()) error("Local book file not found on device.")
+        val loadedMeta =
+          withContext(Dispatchers.IO) {
+            val entity =
+              readerRepo.getBookForFormat(bookId, preferredFormat)
+                ?: error("Book is not registered in offline library.")
+            val file = File(entity.localFilePath)
+            if (!file.exists()) error("Local book file not found on device.")
 
-        val format = runCatching { BookFormat.valueOf(entity.format) }.getOrDefault(BookFormat.EPUB)
+            val format = runCatching { BookFormat.valueOf(entity.format.uppercase()) }.getOrDefault(BookFormat.EPUB)
+            activeFormatName = format.name
+            container.downloadRepository.registerOpenReaderFile(
+              sessionId = readerSessionId,
+              bookId = bookId,
+              format = format.name,
+              filePath = file.absolutePath,
+            )
+            Triple(entity, file, format)
+          }
+        val entity = loadedMeta.first
+        val file = loadedMeta.second
+        val format = loadedMeta.third
+
         if (format == BookFormat.PDF) {
-          var openedEngine: PdfReaderEngine? = null
+          val openedEngineRef = java.util.concurrent.atomic.AtomicReference<PdfReaderEngine?>(null)
           try {
-            val engine = withContext(Dispatchers.IO) { pdfEngineFactory(file) }
-            openedEngine = engine
-            pdfEngine = engine
-            val zoomPrefs = runCatching { prefs.imageZoomSettings.first() }.getOrDefault(ReaderImageZoomSettings())
-            val maxZoom = zoomPrefs.maxZoomScale.coerceIn(2.0f, 8.0f)
-            val savedZoom = runCatching { prefs.getPdfBookZoom(bookId, maxZoom) }.getOrDefault(1.0f).coerceIn(1.0f, maxZoom)
-            val maxPage = (engine.pageCount - 1).coerceAtLeast(0)
-            val page =
-              if (initialPdfPage > 0) (initialPdfPage - 1).coerceIn(0, maxPage)
-              else entity.currentPdfPage.coerceIn(0, maxPage)
+            val nightInvert = _uiState.value.pdfNightInvert
+            val (engine, savedZoom, page, initialBitmap) =
+              withContext(Dispatchers.IO) {
+                val (eng, zoomPrefs) =
+                  coroutineScope {
+                    val engineDef = async {
+                      pdfEngineFactory(file).also { created ->
+                        openedEngineRef.getAndSet(created)?.let { prev -> runCatching { prev.close() } }
+                      }
+                    }
+                    val zoomPrefsDef = async {
+                      runCatching { prefs.imageZoomSettings.first() }.getOrDefault(ReaderImageZoomSettings())
+                    }
+                    engineDef.await() to zoomPrefsDef.await()
+                  }
+                val maxZoom = zoomPrefs.maxZoomScale.coerceIn(2.0f, 8.0f)
+                val z = runCatching { prefs.getPdfBookZoom(bookId, maxZoom) }.getOrDefault(1.0f).coerceIn(1.0f, maxZoom)
+                val maxPage = (eng.pageCount - 1).coerceAtLeast(0)
+                val p =
+                  if (initialPdfPage > 0) (initialPdfPage - 1).coerceIn(0, maxPage)
+                  else entity.currentPdfPage.coerceIn(0, maxPage)
+                val bmp =
+                  runCatching {
+                    eng.renderPage(
+                      pageIndex = p,
+                      targetWidthPx = pdfViewportWidthPx,
+                      nightInvert = nightInvert,
+                      zoomScale = z,
+                    )
+                  }.getOrNull()
+                listOf(eng, z, p, bmp)
+              }
+            val typedEngine = engine as PdfReaderEngine
+            pdfEngine = typedEngine
+            openedEngineRef.set(null)
+            val typedZoom = savedZoom as Float
+            val typedPage = page as Int
+            val typedBitmap = initialBitmap as Bitmap?
             _uiState.update {
               it.copy(
                 isLoading = false,
                 bookEntity = entity,
                 format = format,
-                currentPdfPage = page,
-                pdfPageCount = engine.pageCount,
-                pdfZoomScale = savedZoom,
+                currentPdfPage = typedPage,
+                pdfPageCount = typedEngine.pageCount,
+                pdfZoomScale = typedZoom,
+                pdfBitmap = typedBitmap,
+                isRenderingPdf = typedBitmap == null,
               )
             }
-            renderPdfPage(page, zoomScale = savedZoom)
+            if (typedBitmap == null) {
+              renderPdfPage(typedPage, zoomScale = typedZoom)
+            }
           } catch (ce: CancellationException) {
-            runCatching { openedEngine?.close() }
-            if (pdfEngine === openedEngine) pdfEngine = null
+            val leaked = openedEngineRef.getAndSet(null)
+            runCatching { leaked?.close() }
+            if (pdfEngine === leaked) pdfEngine = null
             throw ce
           } catch (t: Throwable) {
-            runCatching { openedEngine?.close() }
-            if (pdfEngine === openedEngine) pdfEngine = null
+            val leaked = openedEngineRef.getAndSet(null)
+            runCatching { leaked?.close() }
+            if (pdfEngine === leaked) pdfEngine = null
             throw t
           }
         } else {
-          val doc =
-            when (format) {
-              BookFormat.EPUB -> EpubParser.parse(file)
-              BookFormat.HTML -> PlainTextParser.parse(file, isHtml = true, fallbackTitle = entity.title)
-              else -> PlainTextParser.parse(file, isHtml = false, fallbackTitle = entity.title)
+          val startChapterHint = if (initialChapter >= 0) initialChapter else entity.currentChapterIndex
+          val progressiveResult =
+            withContext(Dispatchers.IO) {
+              when (format) {
+                BookFormat.EPUB -> EpubParser.parseProgressive(file, targetChapterHint = startChapterHint)
+                BookFormat.HTML ->
+                  com.example.reader.ProgressiveEpubResult(
+                    PlainTextParser.parse(file, isHtml = true, fallbackTitle = entity.title),
+                  )
+                else ->
+                  com.example.reader.ProgressiveEpubResult(
+                    PlainTextParser.parse(file, isHtml = false, fallbackTitle = entity.title),
+                  )
+              }
             }
+          val doc = progressiveResult.initialDocument
           val maxChapter = (doc.chapters.size - 1).coerceAtLeast(0)
           val startChapter =
             if (initialChapter >= 0) initialChapter.coerceIn(0, maxChapter)
@@ -231,6 +301,7 @@ class ReaderViewModel(
             if (initialParagraph >= 0) initialParagraph
             else entity.currentScrollOffset.coerceAtLeast(0)
           val targetPara = if (initialParagraph >= 0) initialParagraph else null
+
           _uiState.update {
             it.copy(
               isLoading = false,
@@ -243,10 +314,43 @@ class ReaderViewModel(
             )
           }
           saveTextProgress(startChapter, startPara)
+
+          val remainingLoader = progressiveResult.loadRemaining
+          if (remainingLoader != null) {
+            viewModelScope.launch(Dispatchers.IO) {
+              delay(180L)
+              val fullDoc = remainingLoader()
+              val s = settings.value
+              if (s.pageTurnStyle != PageTurnStyle.SCROLL) {
+                withContext(Dispatchers.Default) {
+                  val rtl =
+                    when (s.readingDirectionMode) {
+                      ReadingDirectionMode.RTL -> true
+                      ReadingDirectionMode.LTR -> false
+                      ReadingDirectionMode.AUTO -> s.forceRtl || fullDoc.isRtl || entity.isRtl
+                    }
+                  BookPaginationHelper.paginate(
+                    document = fullDoc,
+                    fontSizeSp = s.fontSizeSp,
+                    lineHeightMultiplier = s.lineHeightMultiplier,
+                    marginDp = s.marginDp,
+                    viewportWidthDp = textViewportWidthDp,
+                    viewportHeightDp = textViewportHeightDp,
+                    forceRtl = rtl,
+                  )
+                }
+              }
+              _uiState.update { cur ->
+                if (cur.document == null) cur else cur.copy(document = fullDoc)
+              }
+            }
+          }
         }
       } catch (ce: CancellationException) {
+        container.downloadRepository.unregisterOpenReaderFile(readerSessionId)
         throw ce
       } catch (t: Throwable) {
+        container.downloadRepository.unregisterOpenReaderFile(readerSessionId)
         _uiState.update {
           it.copy(
             isLoading = false,
@@ -257,10 +361,18 @@ class ReaderViewModel(
     }
   }
 
+  fun updateTextViewportDp(widthDp: Float, heightDp: Float) {
+    if (widthDp > 100f && heightDp > 100f) {
+      textViewportWidthDp = widthDp
+      textViewportHeightDp = heightDp
+    }
+  }
+
   fun updatePdfViewportWidthPx(widthPx: Int) {
-    if (widthPx > 100 && kotlin.math.abs(pdfViewportWidthPx - widthPx) > 48) {
+    val st = _uiState.value
+    val tolerance = if (st.pdfZoomScale <= 1.05f) 120 else 64
+    if (widthPx > 100 && kotlin.math.abs(pdfViewportWidthPx - widthPx) > tolerance) {
       pdfViewportWidthPx = widthPx
-      val st = _uiState.value
       if (pdfEngine != null && st.format == BookFormat.PDF && !st.isLoading) {
         renderPdfPage(st.currentPdfPage, zoomScale = st.pdfZoomScale)
       }
@@ -311,6 +423,7 @@ class ReaderViewModel(
         totalCount = safeTotal,
         progressPercent = progress,
         isRtl = isEffectiveRtl(),
+        format = activeFormatName,
       )
     }
   }
@@ -343,6 +456,7 @@ class ReaderViewModel(
         totalCount = total,
         progressPercent = progress,
         isRtl = isEffectiveRtl(),
+        format = activeFormatName,
       )
     }
   }
@@ -382,6 +496,7 @@ class ReaderViewModel(
         totalCount = total,
         progressPercent = progress,
         isRtl = isEffectiveRtl(),
+        format = activeFormatName,
       )
     }
   }
@@ -461,10 +576,11 @@ class ReaderViewModel(
   }
 
   fun setPdfDoubleTapZoomScale(doubleTapZoom: Float) {
-    val maxZoom = imageZoomSettings.value.maxZoomScale.coerceIn(2.0f, 8.0f)
-    val safeDoubleTap = doubleTapZoom.coerceIn(1.5f, maxZoom)
     viewModelScope.launch {
-      prefs.updateImageZoomSettings { it.copy(doubleTapZoomScale = safeDoubleTap) }
+      prefs.updateImageZoomSettings { current ->
+        val maxZoom = current.maxZoomScale.coerceIn(2.0f, 8.0f)
+        current.copy(doubleTapZoomScale = doubleTapZoom.coerceIn(1.5f, maxZoom))
+      }
     }
   }
 
@@ -1205,9 +1321,12 @@ class ReaderViewModel(
   }
 
   override fun onCleared() {
+    container.downloadRepository.unregisterOpenReaderFile(readerSessionId)
     finishSession()
     synchronized(pdfPageTextCache) { pdfPageTextCache.clear() }
+    _uiState.update { it.copy(pdfBitmap = null, pdfNeighborBitmap = null, pdfNeighborPageIndex = null) }
     pdfEngine?.close()
+    pdfEngine = null
     super.onCleared()
   }
 
@@ -1217,9 +1336,17 @@ class ReaderViewModel(
     private val initialChapter: Int = -1,
     private val initialParagraph: Int = -1,
     private val initialPdfPage: Int = -1,
+    private val preferredFormat: String = "",
   ) : ViewModelProvider.Factory {
     @Suppress("UNCHECKED_CAST")
     override fun <T : ViewModel> create(modelClass: Class<T>): T =
-      ReaderViewModel(bookId, container, initialChapter, initialParagraph, initialPdfPage) as T
+      ReaderViewModel(
+        bookId = bookId,
+        container = container,
+        initialChapter = initialChapter,
+        initialParagraph = initialParagraph,
+        initialPdfPage = initialPdfPage,
+        preferredFormat = preferredFormat,
+      ) as T
   }
 }

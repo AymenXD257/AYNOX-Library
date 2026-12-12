@@ -1,6 +1,7 @@
 package com.example.core.ai.local
 
 import android.content.Context
+import com.example.core.network.executeCancellable
 import com.example.data.local.LibraryDao
 import com.example.data.local.LocalAiModelEntity
 import com.example.data.local.PreferencesStore
@@ -180,75 +181,81 @@ class LocalModelDownloadManager(
         reqBuilder.header("Range", "bytes=$existingBytes-")
       }
 
-      client.newCall(reqBuilder.build()).execute().use { res ->
-        if (res.code == 416 && existingBytes > 0L && attempt == 0) {
-          restartFromZero = true
-          return@use
-        }
-        if (!res.isSuccessful) {
-          throw IllegalStateException("Download server returned HTTP ${res.code}")
-        }
-
-        val contentType = res.header("Content-Type")?.lowercase().orEmpty()
-        if (contentType.contains("text/html") || contentType.contains("application/json")) {
-          throw IllegalStateException("Server returned $contentType instead of model binary.")
-        }
-
-        val body = res.body ?: throw IllegalStateException("Empty response body")
-        val isPartial = res.code == 206
-        val startOffset = if (isPartial) existingBytes else 0L
-        if (!isPartial && partFile.exists()) {
-          partFile.delete()
-        }
-
-        val contentLen = body.contentLength()
-        val totalBytes =
-          when {
-            contentLen > 0L -> startOffset + contentLen
-            spec.sizeBytes > 0L -> spec.sizeBytes
-            else -> -1L
+      val activeJob = coroutineContext[Job]
+      val shouldRestart =
+        client.newCall(reqBuilder.build()).executeCancellable { res ->
+          if (res.code == 416 && existingBytes > 0L && attempt == 0) {
+            return@executeCancellable true
+          }
+          if (!res.isSuccessful) {
+            throw IllegalStateException("Download server returned HTTP ${res.code}")
           }
 
-        var bytesRead = startOffset
-        var lastEmitBytes = bytesRead
-        var lastEmitTime = System.currentTimeMillis()
-        val buffer = ByteArray(32 * 1024)
+          val contentType = res.header("Content-Type")?.lowercase().orEmpty()
+          if (contentType.contains("text/html") || contentType.contains("application/json")) {
+            throw IllegalStateException("Server returned $contentType instead of model binary.")
+          }
 
-        updateTransfer(
-          spec.id,
-          ModelTransferStatus.Downloading(
-            bytesRead = bytesRead,
-            totalBytes = totalBytes,
-            progress = if (totalBytes > 0L) (bytesRead.toFloat() / totalBytes).coerceIn(0f, 1f) else 0f,
-          ),
-        )
+          val body = res.body ?: throw IllegalStateException("Empty response body")
+          val isPartial = res.code == 206
+          val startOffset = if (isPartial) existingBytes else 0L
+          if (!isPartial && partFile.exists()) {
+            partFile.delete()
+          }
 
-        body.byteStream().use { inp ->
-          FileOutputStream(partFile, isPartial).use { out ->
-            while (true) {
-              coroutineContext.ensureActive()
-              val read = inp.read(buffer)
-              if (read == -1) break
-              coroutineContext.ensureActive()
-              out.write(buffer, 0, read)
-              bytesRead += read
-              val now = System.currentTimeMillis()
-              if (bytesRead - lastEmitBytes >= 128 * 1024L || now - lastEmitTime >= 120L) {
-                lastEmitBytes = bytesRead
-                lastEmitTime = now
-                updateTransfer(
-                  spec.id,
-                  ModelTransferStatus.Downloading(
-                    bytesRead = bytesRead,
-                    totalBytes = totalBytes,
-                    progress = if (totalBytes > 0L) (bytesRead.toFloat() / totalBytes).coerceIn(0f, 1f) else 0f,
-                  ),
-                )
-              }
+          val contentLen = body.contentLength()
+          val totalBytes =
+            when {
+              contentLen > 0L -> startOffset + contentLen
+              spec.sizeBytes > 0L -> spec.sizeBytes
+              else -> -1L
             }
-            out.flush()
+
+          var bytesRead = startOffset
+          var lastEmitBytes = bytesRead
+          var lastEmitTime = System.currentTimeMillis()
+          val buffer = ByteArray(32 * 1024)
+
+          updateTransfer(
+            spec.id,
+            ModelTransferStatus.Downloading(
+              bytesRead = bytesRead,
+              totalBytes = totalBytes,
+              progress = if (totalBytes > 0L) (bytesRead.toFloat() / totalBytes).coerceIn(0f, 1f) else 0f,
+            ),
+          )
+
+          body.byteStream().use { inp ->
+            FileOutputStream(partFile, isPartial).use { out ->
+              while (true) {
+                activeJob?.ensureActive()
+                val read = inp.read(buffer)
+                if (read == -1) break
+                activeJob?.ensureActive()
+                out.write(buffer, 0, read)
+                bytesRead += read
+                val now = System.currentTimeMillis()
+                if (bytesRead - lastEmitBytes >= 128 * 1024L || now - lastEmitTime >= 120L) {
+                  lastEmitBytes = bytesRead
+                  lastEmitTime = now
+                  updateTransfer(
+                    spec.id,
+                    ModelTransferStatus.Downloading(
+                      bytesRead = bytesRead,
+                      totalBytes = totalBytes,
+                      progress = if (totalBytes > 0L) (bytesRead.toFloat() / totalBytes).coerceIn(0f, 1f) else 0f,
+                    ),
+                  )
+                }
+              }
+              out.flush()
+            }
           }
+          false
         }
+      if (shouldRestart) {
+        restartFromZero = true
+      } else {
         return
       }
     }

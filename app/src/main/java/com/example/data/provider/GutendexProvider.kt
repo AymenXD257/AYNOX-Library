@@ -12,7 +12,9 @@ import com.example.core.model.ProviderTier
 import com.example.core.model.SearchField
 import com.example.core.model.SearchQuery
 import com.example.core.model.SortOption
+import com.example.core.network.CoverUrlHelper
 import com.example.core.network.NetworkErrorMapper
+import com.example.core.network.executeCancellable
 import com.example.core.network.executeWithRetry
 import com.squareup.moshi.Json
 import com.squareup.moshi.JsonClass
@@ -109,7 +111,13 @@ class GutendexProvider(
             }
             val sortParam =
               when (query.sortOption) {
-                SortOption.RELEVANCE, SortOption.POPULARITY -> "popular"
+                SortOption.RELEVANCE,
+                SortOption.MOST_DOWNLOADED,
+                SortOption.MOST_VIEWED,
+                SortOption.MOST_LIKED,
+                SortOption.HIGHEST_RATED,
+                SortOption.MOST_CITED,
+                SortOption.POPULARITY, -> "popular"
                 SortOption.TITLE_ASC, SortOption.AUTHOR_ASC, SortOption.DATE_ASC -> "ascending"
                 SortOption.DATE_DESC -> "descending"
               }
@@ -117,7 +125,7 @@ class GutendexProvider(
             urlBuilder.addQueryParameter("page", query.page.coerceAtLeast(1).toString())
 
             val req = Request.Builder().url(urlBuilder.build()).get().build()
-            client.newCall(req).execute().use { res ->
+            client.newCall(req).executeCancellable { res ->
               if (!res.isSuccessful) {
                 throw NetworkErrorMapper.fromHttpCode(res.code, descriptor.name)
               }
@@ -214,7 +222,7 @@ class GutendexProvider(
         )
     }
 
-    val cover = book.formats["image/jpeg"]?.let { normalizeHttps(it) }
+    val cover = CoverUrlHelper.normalizeCoverUrl(book.formats["image/jpeg"])
     val authors =
       book.authors.map { person ->
         // Normalize "Austen, Jane" -> "Jane Austen" cleanly
@@ -238,7 +246,8 @@ class GutendexProvider(
       isDrmProtected = false,
       accessLabel = "Public Domain • Free",
       license = "Public Domain (Project Gutenberg)",
-      downloadCount = book.downloadCount,
+      downloadCount = book.downloadCount?.takeIf { it > 0 },
+      downloadsSource = if ((book.downloadCount ?: 0) > 0) "Project Gutenberg" else null,
     )
   }
 

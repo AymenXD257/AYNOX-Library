@@ -277,24 +277,24 @@ private fun specFor(accent: AccentTheme): ThemeSpec =
         swatch = Color(0xFFA78BFA),
       )
 
-    // 12. Graphite — premium neutral dark gray
+    // 12. Graphite — premium neutral slate gray
     AccentTheme.GRAPHITE ->
       ThemeSpec(
-        lightPrimary = Color(0xFF374151),
-        lightSecondary = Color(0xFF4B5563),
+        lightPrimary = Color(0xFF2B3442),
+        lightSecondary = Color(0xFF475569),
         lightTertiary = Color(0xFF0F766E),
-        lightBg = Color(0xFFF8F9FA),
-        lightSurface = Color(0xFFECEEF2),
-        lightCard = Color(0xFFFFFFFF),
-        lightOutline = Color(0xFFCFD4DC),
-        darkPrimary = Color(0xFFD1D5DB),
-        darkSecondary = Color(0xFF9CA3AF),
-        darkTertiary = Color(0xFF5EEAD4),
-        darkBg = Color(0xFF121316),
-        darkSurface = Color(0xFF1B1D22),
-        darkCard = Color(0xFF252830),
-        darkOutline = Color(0xFF3E424E),
-        swatch = Color(0xFF4B5563),
+        lightBg = Color(0xFFE7EBF0),
+        lightSurface = Color(0xFFDCE1E8),
+        lightCard = Color(0xFFF4F6F9),
+        lightOutline = Color(0xFF96A0B0),
+        darkPrimary = Color(0xFFE5E9F2),
+        darkSecondary = Color(0xFFB7C4D8),
+        darkTertiary = Color(0xFF7BE8D8),
+        darkBg = Color(0xFF2E323B),
+        darkSurface = Color(0xFF383D48),
+        darkCard = Color(0xFF454B59),
+        darkOutline = Color(0xFF7D8699),
+        swatch = Color(0xFF6B7280),
       )
 
     // 13. Nordic Light — minimal bright appearance
@@ -512,26 +512,38 @@ private fun lightSchemeForAccent(accent: AccentTheme): ColorScheme {
     onSurface = onBg,
     surfaceVariant = spec.lightCard,
     onSurfaceVariant = onMuted,
+    surfaceDim = lerp(spec.lightSurface, Color.Black, 0.05f),
+    surfaceBright = spec.lightCard,
+    surfaceContainerLowest = spec.lightCard,
+    surfaceContainerLow = spec.lightBg,
+    surfaceContainer = spec.lightSurface,
+    surfaceContainerHigh = lerp(spec.lightSurface, spec.lightBg, 0.38f),
+    surfaceContainerHighest = spec.lightSurface,
     outline = spec.lightOutline,
+    outlineVariant = lerp(spec.lightOutline, spec.lightSurface, 0.42f),
   )
 }
 
 private fun darkSchemeForAccent(accent: AccentTheme): ColorScheme {
   val spec = specFor(accent)
-  val primaryContainer = lerp(spec.darkPrimary, spec.darkBg, 0.70f)
-  val secondaryContainer = lerp(spec.darkSecondary, spec.darkBg, 0.72f)
-  val tertiaryContainer = lerp(spec.darkTertiary, spec.darkBg, 0.72f)
+  val primaryContainer = lerp(spec.darkPrimary, spec.darkBg, 0.68f)
+  val secondaryContainer = lerp(spec.darkSecondary, spec.darkBg, 0.70f)
+  val tertiaryContainer = lerp(spec.darkTertiary, spec.darkBg, 0.70f)
   val onBg =
-    if (accent == AccentTheme.DESERT_SAND || accent == AccentTheme.COFFEE_HOUSE || accent == AccentTheme.GOLDEN_LUXURY || accent == AccentTheme.PAPER_WHITE) {
-      Color(0xFFF6EFE6)
-    } else {
-      CrispWhiteDarkBg
+    when (accent) {
+      AccentTheme.DESERT_SAND, AccentTheme.COFFEE_HOUSE, AccentTheme.GOLDEN_LUXURY, AccentTheme.PAPER_WHITE ->
+        Color(0xFFF6EFE6)
+      AccentTheme.GRAPHITE ->
+        Color(0xFFF5F7FA)
+      else -> CrispWhiteDarkBg
     }
   val onMuted =
-    if (accent == AccentTheme.DESERT_SAND || accent == AccentTheme.COFFEE_HOUSE || accent == AccentTheme.GOLDEN_LUXURY || accent == AccentTheme.PAPER_WHITE) {
-      Color(0xFFC2B4A2)
-    } else {
-      MutedLightInkDarkBg
+    when (accent) {
+      AccentTheme.DESERT_SAND, AccentTheme.COFFEE_HOUSE, AccentTheme.GOLDEN_LUXURY, AccentTheme.PAPER_WHITE ->
+        Color(0xFFC2B4A2)
+      AccentTheme.GRAPHITE ->
+        Color(0xFFD2D8E4)
+      else -> MutedLightInkDarkBg
     }
   return darkColorScheme(
     primary = spec.darkPrimary,
@@ -552,7 +564,15 @@ private fun darkSchemeForAccent(accent: AccentTheme): ColorScheme {
     onSurface = onBg,
     surfaceVariant = spec.darkCard,
     onSurfaceVariant = onMuted,
+    surfaceDim = lerp(spec.darkBg, Color.Black, 0.12f),
+    surfaceBright = spec.darkCard,
+    surfaceContainerLowest = spec.darkBg,
+    surfaceContainerLow = lerp(spec.darkBg, spec.darkSurface, 0.60f),
+    surfaceContainer = spec.darkSurface,
+    surfaceContainerHigh = lerp(spec.darkSurface, spec.darkCard, 0.55f),
+    surfaceContainerHighest = spec.darkCard,
     outline = spec.darkOutline,
+    outlineVariant = lerp(spec.darkOutline, spec.darkSurface, 0.45f),
   )
 }
 

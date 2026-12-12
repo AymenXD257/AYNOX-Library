@@ -106,16 +106,25 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
+import com.example.core.filter.ContentFilterCandidate
+import com.example.core.filter.IslamicContentFilter
 import com.example.core.i18n.LocalAynoxStrings
 import com.example.core.model.BookItem
 import com.example.data.local.CollectionEntity
 import com.example.data.local.DownloadedBookEntity
 import com.example.data.local.ReadingStatus
+import com.example.data.repository.toBookItem
 import com.example.reader.BookPrintManager
 import com.example.reader.BookPrintManager.toPrintableRequest
 import com.example.reader.PrintLaunchResult
 import com.example.ui.components.BookCoverThumbnail
+import com.example.ui.components.FilteredBooksReviewDialog
+import com.example.ui.components.HiddenBooksNoticeBanner
+import com.example.ui.components.RestrictedContentBadge
 import com.example.ui.components.ShelfCoverBannerArtwork
+import com.example.ui.components.ManageDownloadedFormatsDialog
+import com.example.ui.components.PendingRemoveFormatTarget
+import com.example.ui.components.RemoveFormatDownloadDialog
 import com.example.ui.components.ShelfCoverPreset
 import com.example.ui.theme.CairoArabicFamily
 import com.example.ui.viewmodel.LibrarySortOption
@@ -131,14 +140,20 @@ fun LibraryScreen(
   onOpenReader: (String) -> Unit,
   onOpenBookDetails: (BookItem) -> Unit,
   modifier: Modifier = Modifier,
+  onOpenReaderFormat: (bookId: String, format: String) -> Unit = { id, _ -> onOpenReader(id) },
 ) {
   val strings = LocalAynoxStrings.current
   val downloadedBooks by viewModel.downloadedBooks.collectAsStateWithLifecycle()
+  val downloadedFormatsByBook by viewModel.downloadedFormatsByBook.collectAsStateWithLifecycle()
+  val formatTasks by viewModel.formatDownloadTasks.collectAsStateWithLifecycle()
+  val openReaderKeys by viewModel.openReaderKeys.collectAsStateWithLifecycle()
+  val missingFormatKeys by viewModel.missingFormatKeys.collectAsStateWithLifecycle()
   val readingNowBooks by viewModel.readingNowBooks.collectAsStateWithLifecycle()
   val favorites by viewModel.favorites.collectAsStateWithLifecycle()
   val collections by viewModel.collections.collectAsStateWithLifecycle()
   val collectionBooks by viewModel.collectionBooks.collectAsStateWithLifecycle()
   val readingQueue by viewModel.readingQueue.collectAsStateWithLifecycle()
+  val libraryFilterOutcome by viewModel.libraryFilterOutcome.collectAsStateWithLifecycle()
   val duplicateGroups by viewModel.duplicateGroups.collectAsStateWithLifecycle()
   val selectedTab by viewModel.selectedTab.collectAsStateWithLifecycle()
   val selectedStatus by viewModel.selectedStatusFilter.collectAsStateWithLifecycle()
@@ -150,10 +165,13 @@ fun LibraryScreen(
   val selectedBookIds by viewModel.selectedBookIds.collectAsStateWithLifecycle()
   val statusMessage by viewModel.message.collectAsStateWithLifecycle()
   val readerSettings by viewModel.readerSettings.collectAsStateWithLifecycle()
+  val filterConfig by viewModel.filterConfig.collectAsStateWithLifecycle()
   val context = LocalContext.current
   val scope = rememberCoroutineScope()
 
   var pendingDeleteBook by remember { mutableStateOf<DownloadedBookEntity?>(null) }
+  var pendingManageFormatsBook by remember { mutableStateOf<DownloadedBookEntity?>(null) }
+  var pendingRemoveFormat by remember { mutableStateOf<PendingRemoveFormatTarget?>(null) }
   var pendingExportBook by remember { mutableStateOf<DownloadedBookEntity?>(null) }
   var pendingPrintablePdfBook by remember { mutableStateOf<DownloadedBookEntity?>(null) }
   var pendingPrintFallback by remember { mutableStateOf<Pair<DownloadedBookEntity, String>?>(null) }
@@ -166,6 +184,7 @@ fun LibraryScreen(
   var pendingDeleteCollection by remember { mutableStateOf<CollectionEntity?>(null) }
   var showAddExistingBookToShelfDialog by remember { mutableStateOf(false) }
   var showShelfFilters by remember { mutableStateOf(false) }
+  var showReviewFilteredDialog by remember { mutableStateOf(false) }
 
   // Drag & Drop state for book reordering
   var draggingBookIndex by remember { mutableIntStateOf(-1) }
@@ -220,11 +239,15 @@ fun LibraryScreen(
       }
     }
 
-  val favIds = favorites.map { it.bookId }.toSet()
-  val downloadedById = downloadedBooks.associateBy { it.bookId }
+  val favIds = remember(favorites) { favorites.mapTo(HashSet(favorites.size * 2)) { it.bookId } }
+  val downloadedById = remember(downloadedBooks) { downloadedBooks.associateBy { it.bookId } }
+
+  val reviewFilteredCandidates = libraryFilterOutcome.reviewCandidates
+  val hiddenFilteredCount = libraryFilterOutcome.hiddenCount
+  val markedRestrictedIds = libraryFilterOutcome.markedRestrictedIds
 
   val filteredDownloaded =
-    remember(downloadedBooks, selectedTab, selectedStatus, sortOption, searchQuery, selectedCollectionId, collectionBooks) {
+    remember(downloadedBooks, selectedTab, selectedStatus, sortOption, searchQuery, selectedCollectionId, collectionBooks, filterConfig) {
       val q = searchQuery.trim()
       val base =
         when (selectedTab) {
@@ -245,7 +268,8 @@ fun LibraryScreen(
           }
         }.filter {
           (selectedStatus == null || it.statusEnum == selectedStatus) &&
-            (q.isEmpty() || it.title.contains(q, ignoreCase = true) || it.authors.contains(q, ignoreCase = true))
+            (q.isEmpty() || it.title.contains(q, ignoreCase = true) || it.authors.contains(q, ignoreCase = true)) &&
+            !IslamicContentFilter.classifyDownloaded(it, filterConfig).shouldHideInDiscovery(filterConfig)
         }
       if (selectedTab == LibraryTabFilter.COLLECTIONS && selectedCollectionId != null && sortOption == LibrarySortOption.RECENT) {
         val orderMap =
@@ -274,7 +298,7 @@ fun LibraryScreen(
     }
 
   val onlineOnlyFavorites =
-    remember(favorites, downloadedById, selectedTab, searchQuery, selectedCollectionId, collectionBooks) {
+    remember(favorites, downloadedById, selectedTab, searchQuery, selectedCollectionId, collectionBooks, libraryFilterOutcome.isReady, libraryFilterOutcome.visibleFavoriteIds) {
       val q = searchQuery.trim()
       val base =
         when (selectedTab) {
@@ -290,16 +314,22 @@ fun LibraryScreen(
           }
           else -> emptyList()
         }
-      base.filter {
-        q.isEmpty() || it.title.contains(q, ignoreCase = true) || it.authors.contains(q, ignoreCase = true)
+      val filterReady = libraryFilterOutcome.isReady
+      val visibleFavs = libraryFilterOutcome.visibleFavoriteIds
+      base.filter { fav ->
+        (q.isEmpty() || fav.title.contains(q, ignoreCase = true) || fav.authors.contains(q, ignoreCase = true)) &&
+          (!filterReady || fav.bookId in visibleFavs)
       }
     }
 
   val filteredQueue =
-    remember(readingQueue, searchQuery) {
+    remember(readingQueue, searchQuery, libraryFilterOutcome.isReady, libraryFilterOutcome.visibleQueueIds) {
       val q = searchQuery.trim()
-      readingQueue.filter {
-        q.isEmpty() || it.title.contains(q, ignoreCase = true) || it.authors.contains(q, ignoreCase = true)
+      val filterReady = libraryFilterOutcome.isReady
+      val visibleQueue = libraryFilterOutcome.visibleQueueIds
+      readingQueue.filter { entry ->
+        (q.isEmpty() || entry.title.contains(q, ignoreCase = true) || entry.authors.contains(q, ignoreCase = true)) &&
+          (!filterReady || entry.bookId in visibleQueue)
       }
     }
 
@@ -548,6 +578,15 @@ fun LibraryScreen(
         }
       }
 
+      if (hiddenFilteredCount > 0) {
+        item(key = "library_hidden_books_banner") {
+          HiddenBooksNoticeBanner(
+            hiddenCount = hiddenFilteredCount,
+            onReviewClick = { showReviewFilteredDialog = true },
+          )
+        }
+      }
+
       // READING NOW DEDICATED SECTION
       if (selectedTab == LibraryTabFilter.READING_NOW) {
         if (filteredReadingNow.isEmpty()) {
@@ -600,6 +639,9 @@ fun LibraryScreen(
                       LocalLayoutDirection provides if (rtl) LayoutDirection.Rtl else LayoutDirection.Ltr,
                     ) {
                       Column(modifier = Modifier.fillMaxWidth()) {
+                        if (book.bookId in markedRestrictedIds) {
+                          RestrictedContentBadge(bookId = book.bookId)
+                        }
                         Text(
                           text = book.title,
                           style =
@@ -686,12 +728,15 @@ fun LibraryScreen(
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
               ) {
                 BookCoverThumbnail(
-                  coverUrl = qItem.coverUrl,
+                  coverUrl = decoded.coverUrl ?: qItem.coverUrl,
                   title = qItem.title,
                   isPremium = qItem.tier == "PREMIUM",
                   modifier = Modifier.width(54.dp).height(80.dp),
                 )
                 Column(modifier = Modifier.weight(1f)) {
+                  if (qItem.bookId in markedRestrictedIds) {
+                    RestrictedContentBadge(bookId = qItem.bookId)
+                  }
                   Text(qItem.title, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
                   Text(qItem.authors, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
                   Text(qItem.providerName, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
@@ -947,6 +992,7 @@ fun LibraryScreen(
                   book = book,
                   selectionMode = selectionMode,
                   isSelected = book.bookId in selectedBookIds,
+                  isRestrictedMarked = book.bookId in markedRestrictedIds,
                   onClick = {
                     if (selectionMode) viewModel.toggleBookSelection(book.bookId)
                     else onOpenReader(book.bookId)
@@ -1044,6 +1090,9 @@ fun LibraryScreen(
                       LocalLayoutDirection provides if (rtl) LayoutDirection.Rtl else LayoutDirection.Ltr,
                     ) {
                       Column(modifier = Modifier.fillMaxWidth()) {
+                        if (book.bookId in markedRestrictedIds) {
+                          RestrictedContentBadge(bookId = book.bookId)
+                        }
                         Text(
                           text = book.title,
                           style =
@@ -1064,7 +1113,17 @@ fun LibraryScreen(
                       }
                     }
                     Spacer(Modifier.height(2.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    val bookFormats = downloadedFormatsByBook[book.bookId].orEmpty()
+                    val formatsSummary =
+                      if (bookFormats.size > 1) bookFormats.joinToString(" • ") { it.format }
+                      else book.format
+                    val totalSizeBytes =
+                      if (bookFormats.isNotEmpty()) bookFormats.sumOf { it.fileSizeBytes }
+                      else book.fileSizeBytes
+                    FlowRow(
+                      horizontalArrangement = Arrangement.spacedBy(6.dp),
+                      verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
                       Surface(
                         shape = RoundedCornerShape(8.dp),
                         color = MaterialTheme.colorScheme.secondaryContainer,
@@ -1076,13 +1135,23 @@ fun LibraryScreen(
                           modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
                         )
                       }
-                      Text(
-                        text = "${book.format} • ${(book.progressPercent * 100).toInt()}% • ${formatBytes(book.fileSizeBytes)}",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.primary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                      )
+                      Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f),
+                        modifier =
+                          Modifier
+                            .clickable { pendingManageFormatsBook = book }
+                            .testTag("book_formats_badge_${book.bookId}"),
+                      ) {
+                        Text(
+                          text = "$formatsSummary • ${(book.progressPercent * 100).toInt()}% • ${formatBytes(totalSizeBytes)}",
+                          style = MaterialTheme.typography.labelSmall,
+                          color = MaterialTheme.colorScheme.primary,
+                          maxLines = 1,
+                          overflow = TextOverflow.Ellipsis,
+                          modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                        )
+                      }
                     }
                     Spacer(Modifier.height(3.dp))
                     LinearProgressIndicator(progress = { book.progressPercent.coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth())
@@ -1205,12 +1274,22 @@ fun LibraryScreen(
                         )
                       }
                       DropdownMenuItem(
-                        leadingIcon = { Icon(Icons.Filled.Delete, contentDescription = null) },
-                        text = { Text(strings.delete) },
+                        leadingIcon = { Icon(Icons.AutoMirrored.Filled.MenuBook, contentDescription = null) },
+                        text = { Text(strings.manageDownloadedFormatsLabel) },
+                        onClick = {
+                          showCardOverflow = false
+                          pendingManageFormatsBook = book
+                        },
+                        modifier = Modifier.testTag("book_manage_formats_${book.bookId}"),
+                      )
+                      DropdownMenuItem(
+                        leadingIcon = { Icon(Icons.Filled.Delete, contentDescription = null, tint = MaterialTheme.colorScheme.error) },
+                        text = { Text(strings.deleteEntireBookLabel, color = MaterialTheme.colorScheme.error) },
                         onClick = {
                           showCardOverflow = false
                           pendingDeleteBook = book
                         },
+                        modifier = Modifier.testTag("book_delete_entire_${book.bookId}"),
                       )
                     }
                   }
@@ -1240,12 +1319,15 @@ fun LibraryScreen(
               horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
               BookCoverThumbnail(
-                coverUrl = fav.coverUrl,
+                coverUrl = itemBook.coverUrl ?: fav.coverUrl,
                 title = fav.title,
                 isPremium = fav.tier == "PREMIUM",
                 modifier = Modifier.width(54.dp).height(80.dp),
               )
               Column(modifier = Modifier.weight(1f)) {
+                if (fav.bookId in markedRestrictedIds) {
+                  RestrictedContentBadge(bookId = fav.bookId)
+                }
                 Text(fav.title, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 Text(fav.authors, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
                 Text("${strings.onlineOnly} • ${fav.providerName}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.secondary)
@@ -1288,18 +1370,95 @@ fun LibraryScreen(
     )
   }
 
+  pendingManageFormatsBook?.let { book ->
+    val formatsForBook =
+      downloadedFormatsByBook[book.bookId]?.takeIf { it.isNotEmpty() }
+        ?: listOf(
+          com.example.data.local.DownloadedBookFormatEntity(
+            bookId = book.bookId,
+            format = book.format.uppercase(),
+            localFilePath = book.localFilePath,
+            fileSizeBytes = book.fileSizeBytes,
+            fileHash = book.fileHash,
+            sourceUrl = book.sourceUrl,
+            downloadedAt = book.downloadedAt,
+            lastReadAt = book.lastReadAt,
+            currentChapterIndex = book.currentChapterIndex,
+            currentScrollOffset = book.currentScrollOffset,
+            currentPdfPage = book.currentPdfPage,
+            totalChaptersOrPages = book.totalChaptersOrPages,
+            progressPercent = book.progressPercent,
+            isRtl = book.isRtl,
+            isImported = book.isImported,
+            isDrmProtected = book.isDrmProtected,
+          ),
+        )
+    val cachedBookItem by androidx.compose.runtime.produceState<BookItem?>(
+      initialValue = null,
+      key1 = book.bookId,
+    ) {
+      value = viewModel.getCachedBook(book.bookId)
+    }
+    val onlineOptions = cachedBookItem?.downloadOptions ?: emptyList()
+    val effectiveBookItem = cachedBookItem ?: book.toBookItem()
+    ManageDownloadedFormatsDialog(
+      bookId = book.bookId,
+      bookTitle = book.title,
+      downloadedFormats = formatsForBook,
+      onlineOptions = onlineOptions,
+      formatTasks = formatTasks,
+      openReaderKeys = openReaderKeys,
+      missingFormatKeys = missingFormatKeys,
+      onOpenReaderFormat = { fmt -> onOpenReaderFormat(book.bookId, fmt) },
+      onDownloadOption = { opt -> viewModel.downloadBookFormat(effectiveBookItem, opt) },
+      onPauseDownload = { fmt -> viewModel.pauseFormatDownload(book.bookId, fmt) },
+      onResumeDownload = { fmt -> viewModel.resumeFormatDownload(book.bookId, fmt) },
+      onCancelDownload = { fmt -> viewModel.cancelFormatDownload(book.bookId, fmt) },
+      onRetryDownload = { fmt -> viewModel.retryFormatDownload(book.bookId, fmt) },
+      onRequestRemoveFormat = { fmtEntity ->
+        pendingRemoveFormat =
+          PendingRemoveFormatTarget(
+            bookId = book.bookId,
+            bookTitle = book.title,
+            format = fmtEntity.format.uppercase(),
+            fileSizeBytes = fmtEntity.fileSizeBytes,
+          )
+      },
+      onRequestDeleteEntireBook = { pendingDeleteBook = book },
+      onDismiss = { pendingManageFormatsBook = null },
+    )
+  }
+
+  pendingRemoveFormat?.let { target ->
+    RemoveFormatDownloadDialog(
+      target = target,
+      onConfirmRemove = {
+        pendingRemoveFormat = null
+        viewModel.deleteDownloadedFormat(
+          bookId = target.bookId,
+          format = target.format,
+          deletedMessage = { strings.formatRemovedMsgFormat.format(target.format) },
+          blockedMessage = strings.formatBlockedInReaderMsgFormat.format(target.format),
+        )
+      },
+      onDismiss = { pendingRemoveFormat = null },
+    )
+  }
+
   pendingDeleteBook?.let { target ->
     AlertDialog(
       onDismissRequest = { pendingDeleteBook = null },
-      title = { Text("Delete Offline Book?") },
-      text = { Text("Remove '${target.title}' and its local file from device storage?") },
+      title = { Text(strings.safeDeleteBookTitle) },
+      text = { Text(strings.safeDeleteBookMessageFormat.format(target.title)) },
       confirmButton = {
         Button(
           onClick = {
             viewModel.deleteBook(target)
             pendingDeleteBook = null
           },
-        ) { Text(strings.delete) }
+          colors = androidx.compose.material3.ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+          modifier = Modifier.minimumInteractiveComponentSize().testTag("confirm_delete_entire_book_btn"),
+        ) { Text(strings.deleteEntireBookLabel) }
       },
       dismissButton = { TextButton(onClick = { pendingDeleteBook = null }) { Text(strings.cancel) } },
     )
@@ -1466,6 +1625,21 @@ fun LibraryScreen(
       },
     )
   }
+
+  if (showReviewFilteredDialog) {
+    FilteredBooksReviewDialog(
+      candidates = reviewFilteredCandidates,
+      onToggleOverride = viewModel::setBookFilterOverride,
+      onOpenBookDetails = { book ->
+        showReviewFilteredDialog = false
+        viewModel.rememberBook(book)
+        onOpenBookDetails(book)
+      },
+      onDeleteDownloadedBook = viewModel::deleteBook,
+      onClearOverrides = viewModel::clearBookFilterOverrides,
+      onDismiss = { showReviewFilteredDialog = false },
+    )
+  }
 }
 
 @Composable
@@ -1473,6 +1647,7 @@ private fun LibraryGridBookTile(
   book: DownloadedBookEntity,
   selectionMode: Boolean,
   isSelected: Boolean,
+  isRestrictedMarked: Boolean = false,
   onClick: () -> Unit,
   onChangeStatus: () -> Unit,
   modifier: Modifier = Modifier,
@@ -1496,6 +1671,12 @@ private fun LibraryGridBookTile(
             contentDescription = null,
             tint = MaterialTheme.colorScheme.primary,
             modifier = Modifier.align(Alignment.TopEnd).padding(6.dp),
+          )
+        }
+        if (isRestrictedMarked) {
+          RestrictedContentBadge(
+            bookId = book.bookId,
+            modifier = Modifier.align(Alignment.BottomStart).padding(6.dp),
           )
         }
       }

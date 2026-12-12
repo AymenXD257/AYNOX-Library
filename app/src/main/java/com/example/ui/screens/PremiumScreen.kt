@@ -64,6 +64,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
+import com.example.core.model.BookIdentityHelper
 import com.example.core.model.BookItem
 import com.example.core.model.LanguageFilter
 import com.example.core.model.PriceFilter
@@ -85,6 +86,8 @@ fun PremiumScreen(
   val downloadTasks by viewModel.downloadTasks.collectAsStateWithLifecycle()
   val downloadedIds by viewModel.downloadedIds.collectAsStateWithLifecycle()
   val keyboard = LocalSoftwareKeyboardController.current
+  val safeBooks = remember(uiState.books) { BookIdentityHelper.stabilizeBookList(uiState.books, mergeSameItems = true) }
+  val safeNotices = remember(viewModel.ecosystemNotices) { viewModel.ecosystemNotices.distinctBy { it.id } }
 
   Box(modifier = modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
     Column(modifier = Modifier.fillMaxSize().widthIn(max = 840.dp)) {
@@ -302,7 +305,7 @@ fun PremiumScreen(
         item { LinearProgressIndicator(modifier = Modifier.fillMaxWidth()) }
       }
 
-      items(uiState.books, key = { it.id }) { book ->
+      items(safeBooks, key = { it.id }) { book ->
         BookCatalogCard(
           book = book,
           isDownloaded = book.id in downloadedIds,
@@ -333,7 +336,7 @@ fun PremiumScreen(
         )
       }
 
-      items(viewModel.ecosystemNotices, key = { it.id }) { notice ->
+      items(safeNotices, key = { it.id }) { notice ->
         Card(
           shape = RoundedCornerShape(14.dp),
           colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),

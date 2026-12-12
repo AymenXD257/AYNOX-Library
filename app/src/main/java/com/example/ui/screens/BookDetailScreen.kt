@@ -28,7 +28,9 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.BookmarkAdd
 import androidx.compose.material.icons.filled.BookmarkAdded
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CreateNewFolder
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
@@ -38,9 +40,12 @@ import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PersonSearch
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -71,15 +76,28 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import com.example.core.filter.ContentClassificationResult
+import com.example.core.filter.IslamicContentFilter
+import com.example.core.filter.IslamicContentFilterConfig
+import com.example.core.filter.IslamicFilterMode
 import com.example.core.i18n.LocalAynoxStrings
 import com.example.core.model.BookDownloadOption
+import com.example.core.model.BookIdentityHelper
 import com.example.core.model.BookItem
 import com.example.core.model.ProviderTier
 import com.example.data.local.CollectionEntity
+import com.example.data.local.DownloadedBookFormatEntity
+import com.example.data.repository.DownloadRepository
 import com.example.data.repository.DownloadStatus
 import com.example.data.repository.DownloadTaskInfo
 import com.example.ui.components.BookCoverThumbnail
 import com.example.ui.components.BookShelfPosterCard
+import com.example.ui.components.FormatOptionRowCard
+import com.example.ui.components.PendingRemoveFormatTarget
+import com.example.ui.components.RemoveFormatDownloadDialog
+import com.example.ui.components.RestrictedContentBadge
+import com.example.ui.components.SafeDeleteRestrictedBookDialog
+import com.example.ui.components.formatClassificationReason
 import com.example.ui.theme.CairoArabicFamily
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -120,11 +138,27 @@ fun BookDetailScreen(
   onOpenSimilarBook: (BookItem) -> Unit,
   onToggleSimilarFavorite: (BookItem) -> Unit,
   modifier: Modifier = Modifier,
+  classificationResult: ContentClassificationResult? = null,
+  filterConfig: IslamicContentFilterConfig = IslamicContentFilterConfig.DEFAULT,
+  onToggleFilterOverride: ((allow: Boolean) -> Unit)? = null,
+  onDeleteDownloadedBook: (() -> Unit)? = null,
+  downloadedFormats: List<DownloadedBookFormatEntity> = emptyList(),
+  formatDownloadTasks: Map<String, DownloadTaskInfo> = emptyMap(),
+  openReaderKeys: Set<String> = emptySet(),
+  missingFormatKeys: Set<String> = emptySet(),
+  onOpenReaderFormat: (String) -> Unit = { _ -> onOpenReader() },
+  onPauseFormatDownload: (String) -> Unit = { _ -> onPauseDownload() },
+  onResumeFormatDownload: (String) -> Unit = { _ -> onResumeDownload() },
+  onCancelFormatDownload: (String) -> Unit = { _ -> onCancelDownload() },
+  onRetryFormatDownload: (String) -> Unit = { _ -> onRetryDownload() },
+  onDeleteDownloadedFormat: ((format: String) -> Unit)? = null,
 ) {
   val strings = LocalAynoxStrings.current
   val layoutDir = if (book.isRtlLanguage) LayoutDirection.Rtl else LayoutDirection.Ltr
   val isPremium = book.tier == ProviderTier.PREMIUM
   var showCollectionDialog by remember { mutableStateOf(false) }
+  var showSafeDeleteDialog by remember { mutableStateOf(false) }
+  var pendingRemoveFormat by remember { mutableStateOf<PendingRemoveFormatTarget?>(null) }
   var selectedDetailTab by remember { mutableIntStateOf(0) }
   val availabilityState = book.availabilityState(isDownloaded)
 
@@ -230,6 +264,9 @@ fun BookDetailScreen(
                   modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
                 )
               }
+              if (classificationResult != null && (classificationResult.shouldShowMarkedBadge(filterConfig) || (classificationResult.isFlaggedByConfig && !classificationResult.isOverridden))) {
+                RestrictedContentBadge(bookId = book.id)
+              }
             }
             CompositionLocalProvider(LocalLayoutDirection provides layoutDir) {
               Column(modifier = Modifier.fillMaxWidth()) {
@@ -298,6 +335,167 @@ fun BookDetailScreen(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                   )
+                }
+              }
+            }
+
+            // Documented Popularity & Reader Metrics Card (never fabricated)
+            Surface(
+              shape = RoundedCornerShape(16.dp),
+              color = MaterialTheme.colorScheme.surface,
+              modifier = Modifier.fillMaxWidth().testTag("detail_popularity_card"),
+            ) {
+              Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                  text = strings.popularityStatsLabel,
+                  style = MaterialTheme.typography.titleSmall,
+                  fontWeight = FontWeight.Bold,
+                )
+                if (!book.hasAnyPopularityMetric) {
+                  Text(
+                    text = strings.popularityMetricsUnavailable,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                  )
+                } else {
+                  book.averageRating?.takeIf { it > 0.0 }?.let { avg ->
+                    val countPart = book.ratingsCount?.takeIf { it > 0 }?.let { " ($it)" }.orEmpty()
+                    val srcPart = book.ratingsSource?.let { " • $it" }.orEmpty()
+                    MetadataRow(
+                      label = strings.ratingLabel,
+                      value = String.format(java.util.Locale.US, "%.1f / 5.0%s%s", avg, countPart, srcPart),
+                    )
+                  }
+                  book.likesCount?.takeIf { it > 0 }?.let { likes ->
+                    val srcPart = book.likesSource?.let { " • $it" }.orEmpty()
+                    MetadataRow(
+                      label = strings.likesLabel,
+                      value = "${java.text.NumberFormat.getIntegerInstance().format(likes)}$srcPart",
+                    )
+                  }
+                  book.starsCount?.takeIf { it > 0 }?.let { stars ->
+                    val srcPart = book.starsSource?.let { " • $it" }.orEmpty()
+                    MetadataRow(
+                      label = strings.starsLabel,
+                      value = "${java.text.NumberFormat.getIntegerInstance().format(stars)}$srcPart",
+                    )
+                  }
+                  book.viewsCount?.takeIf { it > 0 }?.let { views ->
+                    val srcPart = book.viewsSource?.let { " • $it" }.orEmpty()
+                    MetadataRow(
+                      label = strings.viewsLabel,
+                      value = "${java.text.NumberFormat.getIntegerInstance().format(views)}$srcPart",
+                    )
+                  }
+                  book.downloadCount?.takeIf { it > 0 }?.let { dl ->
+                    val srcPart = book.downloadsSource?.let { " • $it" }.orEmpty()
+                    MetadataRow(
+                      label = strings.downloadsStatLabel,
+                      value = "${java.text.NumberFormat.getIntegerInstance().format(dl)}$srcPart",
+                    )
+                  }
+                  book.citationsOrReadsCount?.takeIf { it > 0 }?.let { cit ->
+                    val srcPart = book.citationsSource?.let { " • $it" }.orEmpty()
+                    MetadataRow(
+                      label = strings.citationsReadsLabel,
+                      value = "${java.text.NumberFormat.getIntegerInstance().format(cit)}$srcPart",
+                    )
+                  }
+                  book.wantToReadAddsCount?.takeIf { it > 0 }?.let { wants ->
+                    val srcPart = book.wantToReadSource?.let { " • $it" }.orEmpty()
+                    MetadataRow(
+                      label = strings.wantToReadAddsLabel,
+                      value = "${java.text.NumberFormat.getIntegerInstance().format(wants)}$srcPart",
+                    )
+                  }
+                  book.readingLogAddsCount?.takeIf { it > 0 }?.let { logs ->
+                    val srcPart = book.readingLogSource?.let { " • $it" }.orEmpty()
+                    MetadataRow(
+                      label = strings.readingLogAddsLabel,
+                      value = "${java.text.NumberFormat.getIntegerInstance().format(logs)}$srcPart",
+                    )
+                  }
+                  book.editionsCount?.takeIf { it > 0 }?.let { editions ->
+                    val srcPart = book.editionsSource?.let { " • $it" }.orEmpty()
+                    MetadataRow(
+                      label = strings.editionsLabel,
+                      value = "${java.text.NumberFormat.getIntegerInstance().format(editions)}$srcPart",
+                    )
+                  }
+                }
+              }
+            }
+
+            if (classificationResult != null && (classificationResult.isFlaggedByConfig || classificationResult.isOverridden)) {
+              val reasonText = formatClassificationReason(classificationResult, strings)
+              Surface(
+                shape = RoundedCornerShape(16.dp),
+                color =
+                  if (classificationResult.isOverridden) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f)
+                  else MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.55f),
+                modifier = Modifier.fillMaxWidth().testTag("detail_content_filter_card"),
+              ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                  Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                  ) {
+                    if (classificationResult.isOverridden) {
+                      Icon(
+                        Icons.Filled.CheckCircle,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(18.dp),
+                      )
+                      Text(
+                        text = strings.bookOverriddenAllowedLabel,
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold,
+                      )
+                    } else {
+                      RestrictedContentBadge(bookId = book.id)
+                    }
+                  }
+                  if (reasonText.isNotBlank()) {
+                    Text(
+                      text = reasonText,
+                      style = MaterialTheme.typography.bodySmall,
+                      color = MaterialTheme.colorScheme.onSurface,
+                    )
+                  }
+                  Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                  ) {
+                    if (onToggleFilterOverride != null) {
+                      if (classificationResult.isOverridden) {
+                        OutlinedButton(
+                          onClick = { onToggleFilterOverride(false) },
+                          modifier = Modifier.weight(1f).minimumInteractiveComponentSize().testTag("detail_remove_override_btn"),
+                        ) {
+                          Text(strings.removeOverrideLabel, maxLines = 1)
+                        }
+                      } else {
+                        Button(
+                          onClick = { onToggleFilterOverride(true) },
+                          modifier = Modifier.weight(1f).minimumInteractiveComponentSize().testTag("detail_allow_book_btn"),
+                        ) {
+                          Text(strings.allowThisBookLabel, maxLines = 1)
+                        }
+                      }
+                    }
+                    if (isDownloaded && onDeleteDownloadedBook != null) {
+                      OutlinedButton(
+                        onClick = { showSafeDeleteDialog = true },
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                        modifier = Modifier.minimumInteractiveComponentSize().testTag("detail_safe_delete_btn"),
+                      ) {
+                        Icon(Icons.Filled.Delete, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(strings.delete, maxLines = 1)
+                      }
+                    }
+                  }
                 }
               }
             }
@@ -407,32 +605,102 @@ fun BookDetailScreen(
               else -> Unit
             }
 
-            if (!isDownloaded && book.downloadOptions.isNotEmpty()) {
+            val downloadedByFormat = downloadedFormats.associateBy { it.format.uppercase() }
+            val onlineByFormat = book.downloadOptions.distinctBy { it.format.name.uppercase() }.associateBy { it.format.name.uppercase() }
+            val allFormats =
+              (downloadedByFormat.keys + onlineByFormat.keys)
+                .distinct()
+                .sortedWith(
+                  compareBy { fmt ->
+                    when (fmt) {
+                      "EPUB" -> 0
+                      "PDF" -> 1
+                      "HTML" -> 2
+                      "TXT" -> 3
+                      else -> 4
+                    }
+                  },
+                )
+
+            if (!isDownloaded && book.downloadOptions.isNotEmpty() && onDownloadAndRead != null) {
               val preferred =
                 book.downloadOptions.firstOrNull { it.format.name == "EPUB" }
                   ?: book.downloadOptions.firstOrNull { it.format.name == "PDF" }
                   ?: book.downloadOptions.first()
+              Button(
+                onClick = { onDownloadAndRead(preferred) },
+                modifier = Modifier.fillMaxWidth().minimumInteractiveComponentSize().testTag("detail_download_and_read_btn"),
+              ) {
+                Icon(Icons.AutoMirrored.Filled.MenuBook, contentDescription = null)
+                Spacer(Modifier.width(8.dp))
+                Text("${strings.downloadAndRead} (${preferred.format.label})")
+              }
+            }
+
+            if (allFormats.isNotEmpty()) {
               Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (onDownloadAndRead != null) {
-                  Button(
-                    onClick = { onDownloadAndRead(preferred) },
-                    modifier = Modifier.fillMaxWidth().minimumInteractiveComponentSize().testTag("detail_download_and_read_btn"),
-                  ) {
-                    Icon(Icons.AutoMirrored.Filled.MenuBook, contentDescription = null)
-                    Spacer(Modifier.width(8.dp))
-                    Text("${strings.downloadAndRead} (${preferred.format.label})")
-                  }
-                }
                 Text(strings.availableOfflineFormats, style = MaterialTheme.typography.titleSmall)
-                book.downloadOptions.distinctBy { it.format }.forEach { opt ->
-                  val sizeSuffix = opt.fileSizeBytes?.takeIf { it > 0L }?.let { " • ${formatDetailBytes(it)}" }.orEmpty()
-                  OutlinedButton(
-                    onClick = { onDownload(opt) },
-                    modifier = Modifier.fillMaxWidth().minimumInteractiveComponentSize(),
-                  ) {
-                    Icon(Icons.Filled.Download, contentDescription = null)
-                    Spacer(Modifier.width(8.dp))
-                    Text("${strings.download} ${opt.label}$sizeSuffix")
+                allFormats.forEach { fmt ->
+                  val key = DownloadRepository.formatTaskKey(book.id, fmt)
+                  val dlEntry = downloadedByFormat[fmt]
+                  val onlineOpt = onlineByFormat[fmt]
+                  val fmtTask =
+                    formatDownloadTasks[key]
+                      ?: downloadTask?.takeIf { it.option.format.name.equals(fmt, ignoreCase = true) }
+                  val isOpen = key in openReaderKeys || (dlEntry?.localFilePath?.let { it in openReaderKeys } == true)
+                  val isMissing = key in missingFormatKeys
+                  FormatOptionRowCard(
+                    formatLabel = fmt,
+                    downloadedEntry = dlEntry,
+                    onlineOption = onlineOpt,
+                    taskInfo = fmtTask,
+                    isOpenInReader = isOpen,
+                    isFileMissing = isMissing,
+                    openButtonTag = "detail_open_format_$fmt",
+                    downloadButtonTag = "detail_download_format_$fmt",
+                    deleteButtonTag = "detail_delete_format_$fmt",
+                    onOpenFormat = { onOpenReaderFormat(fmt) },
+                    onDownloadFormat = { onlineOpt?.let(onDownload) },
+                    onPauseDownload = { onPauseFormatDownload(fmt) },
+                    onResumeDownload = { onResumeFormatDownload(fmt) },
+                    onCancelDownload = { onCancelFormatDownload(fmt) },
+                    onRetryDownload = { onRetryFormatDownload(fmt) },
+                    onRequestRemoveDownload = {
+                      if (dlEntry != null) {
+                        pendingRemoveFormat =
+                          PendingRemoveFormatTarget(
+                            bookId = book.id,
+                            bookTitle = book.title,
+                            format = dlEntry.format.uppercase(),
+                            fileSizeBytes = dlEntry.fileSizeBytes,
+                          )
+                      }
+                    },
+                  )
+                  if (dlEntry == null && fmtTask == null) {
+                    val extraFilesForFormat =
+                      book.downloadOptions.filter {
+                        it.format.name.equals(fmt, ignoreCase = true) && it.url != onlineOpt?.url
+                      }
+                    extraFilesForFormat.forEachIndexed { extraIdx, extraOpt ->
+                      OutlinedButton(
+                        onClick = { onDownloadAndRead?.invoke(extraOpt) ?: onDownload(extraOpt) },
+                        modifier =
+                          Modifier
+                            .fillMaxWidth()
+                            .minimumInteractiveComponentSize()
+                            .testTag("detail_download_extra_${fmt}_$extraIdx"),
+                      ) {
+                        Icon(Icons.Filled.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        val sizePart = extraOpt.fileSizeBytes?.takeIf { it > 0L }?.let { " • ${formatDetailBytes(it)}" }.orEmpty()
+                        Text(
+                          text = "${extraOpt.label}$sizePart",
+                          maxLines = 1,
+                          overflow = TextOverflow.Ellipsis,
+                        )
+                      }
+                    }
                   }
                 }
               }
@@ -469,14 +737,16 @@ fun BookDetailScreen(
                   Text(strings.officialStore)
                 }
               }
-              book.previewUrl?.let { url ->
-                OutlinedButton(
-                  onClick = { onOpenExternalUrl(url) },
-                  modifier = Modifier.weight(1f).minimumInteractiveComponentSize().testTag("detail_official_preview_btn"),
-                ) {
-                  Icon(Icons.Filled.OpenInBrowser, contentDescription = null)
-                  Spacer(Modifier.width(6.dp))
-                  Text(strings.webPreview)
+              if (!book.hasDownloadableFile && !isDownloaded) {
+                book.previewUrl?.let { url ->
+                  OutlinedButton(
+                    onClick = { onOpenExternalUrl(url) },
+                    modifier = Modifier.weight(1f).minimumInteractiveComponentSize().testTag("detail_official_preview_btn"),
+                  ) {
+                    Icon(Icons.Filled.OpenInBrowser, contentDescription = null)
+                    Spacer(Modifier.width(6.dp))
+                    Text(strings.webPreview)
+                  }
                 }
               }
             }
@@ -563,16 +833,22 @@ fun BookDetailScreen(
           }
         }
 
+        val safeSimilarBooks =
+          remember(similarBooks) { BookIdentityHelper.stabilizeBookList(similarBooks, mergeSameItems = true) }
         // Smart Similar Books Shelf
-        if (similarBooks.isNotEmpty()) {
+        if (safeSimilarBooks.isNotEmpty()) {
           Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(strings.similarBooks, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
             LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-              items(similarBooks, key = { it.id }) { sim ->
+              items(safeSimilarBooks, key = { it.id }) { sim ->
+                val simMarked =
+                  filterConfig.mode == IslamicFilterMode.MARK_RESTRICTED &&
+                    IslamicContentFilter.classify(sim, filterConfig).shouldShowMarkedBadge(filterConfig)
                 BookShelfPosterCard(
                   book = sim,
                   isDownloaded = sim.id in downloadedIds,
                   isFavorite = sim.id in favoriteIds,
+                  isRestrictedMarked = simMarked,
                   onClick = { onOpenSimilarBook(sim) },
                   onToggleFavorite = { onToggleSimilarFavorite(sim) },
                 )
@@ -642,6 +918,28 @@ fun BookDetailScreen(
           Text(strings.close)
         }
       },
+    )
+  }
+
+  if (showSafeDeleteDialog && onDeleteDownloadedBook != null) {
+    SafeDeleteRestrictedBookDialog(
+      bookTitle = book.title,
+      onConfirmDelete = {
+        showSafeDeleteDialog = false
+        onDeleteDownloadedBook()
+      },
+      onDismiss = { showSafeDeleteDialog = false },
+    )
+  }
+
+  pendingRemoveFormat?.let { target ->
+    RemoveFormatDownloadDialog(
+      target = target,
+      onConfirmRemove = {
+        pendingRemoveFormat = null
+        onDeleteDownloadedFormat?.invoke(target.format)
+      },
+      onDismiss = { pendingRemoveFormat = null },
     )
   }
 }

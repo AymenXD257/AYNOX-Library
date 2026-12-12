@@ -12,6 +12,8 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -29,7 +31,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.automirrored.filled.ReceiptLong
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CleaningServices
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.CloudSync
@@ -41,10 +45,12 @@ import androidx.compose.material.icons.filled.OpenInBrowser
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.RestartAlt
+import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.Translate
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -74,6 +80,8 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.core.filter.IslamicFilterMode
+import com.example.core.filter.RestrictedContentCategory
 import com.example.core.i18n.AppLanguage
 import com.example.core.i18n.LocalAynoxStrings
 import com.example.core.translation.LanguagePackStatus
@@ -84,7 +92,9 @@ import com.example.data.local.ReaderFontChoice
 import com.example.data.local.ReaderThemeMode
 import com.example.data.local.ReadingDirectionMode
 import com.example.data.local.TranslationDisplayMode
+import com.example.data.provider.VerifiedSourceRegistry
 import com.example.data.repository.SyncStatusBadge
+import com.example.ui.components.FilteredBooksReviewDialog
 import com.example.ui.components.ManageSourcesDialog
 import com.example.ui.components.ProfilePhotoCropDialog
 import com.example.ui.components.UserProfileAvatar
@@ -95,6 +105,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(
   viewModel: SettingsViewModel,
@@ -117,8 +128,10 @@ fun SettingsScreen(
   val translationPacks by viewModel.translationPacks.collectAsStateWithLifecycle()
   val translationCacheBytes by viewModel.translationCacheBytes.collectAsStateWithLifecycle()
   val translationCacheCount by viewModel.translationCacheCount.collectAsStateWithLifecycle()
+  val filteredBookCandidates by viewModel.filteredBookCandidates.collectAsStateWithLifecycle()
 
   androidx.compose.runtime.LaunchedEffect(Unit) {
+    viewModel.ensureCloudServicesObserved()
     viewModel.refreshStorageUsage()
   }
 
@@ -132,8 +145,14 @@ fun SettingsScreen(
   var confirmClearHistory by remember { mutableStateOf(false) }
   var confirmResetPersonalization by remember { mutableStateOf(false) }
   var showManageSources by remember { mutableStateOf(false) }
+  var showReviewFilteredDialog by remember { mutableStateOf(false) }
+  var customTopicInput by remember { mutableStateOf("") }
   var pendingCropUri by remember { mutableStateOf<Uri?>(null) }
-  val enabledSourcesCount = viewModel.availableProviders.count { it.id !in appPrefs.disabledProviderIds }
+  val totalSourcesCount = VerifiedSourceRegistry.TOTAL_SOURCE_COUNT
+  val enabledSourcesCount =
+    remember(appPrefs.disabledProviderIds) {
+      (totalSourcesCount - appPrefs.disabledProviderIds.size).coerceAtLeast(0)
+    }
 
   val photoPickerLauncher =
     rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
@@ -614,7 +633,7 @@ fun SettingsScreen(
           }
           HorizontalDivider()
           Text(
-            text = "${strings.manageSources}: $enabledSourcesCount / ${viewModel.availableProviders.size}",
+            text = "${strings.manageSources}: $enabledSourcesCount / $totalSourcesCount",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
           )
@@ -624,7 +643,125 @@ fun SettingsScreen(
           ) {
             Icon(Icons.Filled.Tune, contentDescription = null, modifier = Modifier.size(16.dp))
             Spacer(Modifier.width(6.dp))
-            Text("${strings.manageSources} ($enabledSourcesCount/${viewModel.availableProviders.size})", maxLines = 1)
+            Text("${strings.manageSources} ($enabledSourcesCount/$totalSourcesCount)", maxLines = 1)
+          }
+        }
+      }
+
+      // Islamic Content Filtering & Restricted Books (100% Local & Private)
+      item {
+        SettingsSectionCard(
+          title = strings.islamicFilterSectionTitle,
+          modifier = Modifier.testTag("settings_islamic_filter_section"),
+        ) {
+          Text(
+            text = strings.islamicFilterPrivacySubtitle,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+          Text(strings.islamicFilterModeLabel, style = MaterialTheme.typography.labelLarge)
+          Row(
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            IslamicFilterMode.entries.forEach { mode ->
+              FilterChip(
+                selected = appPrefs.islamicFilterMode == mode,
+                onClick = { viewModel.setIslamicFilterMode(mode) },
+                label = { Text(strings.islamicFilterModeLabelFor(mode), maxLines = 1) },
+                modifier = Modifier.testTag("islamic_filter_mode_${mode.name.lowercase()}"),
+              )
+            }
+          }
+
+          HorizontalDivider()
+          Text(strings.islamicFilterCategoriesTitle, style = MaterialTheme.typography.labelLarge)
+          RestrictedContentCategory.entries.forEach { category ->
+            val enabled = category in appPrefs.enabledRestrictedCategories
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.SpaceBetween,
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Text(
+                text = strings.restrictedCategoryLabel(category),
+                style = MaterialTheme.typography.bodyMedium,
+                modifier = Modifier.weight(1f).padding(end = 12.dp),
+              )
+              Switch(
+                checked = enabled,
+                onCheckedChange = { viewModel.toggleRestrictedCategory(category, it) },
+                modifier = Modifier.testTag("islamic_cat_${category.name.lowercase()}"),
+              )
+            }
+          }
+
+          HorizontalDivider()
+          Text(strings.customRestrictedTopicsTitle, style = MaterialTheme.typography.labelLarge)
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            OutlinedTextField(
+              value = customTopicInput,
+              onValueChange = { customTopicInput = it },
+              label = { Text(strings.customRestrictedTopicsHint, maxLines = 1) },
+              singleLine = true,
+              modifier = Modifier.weight(1f).testTag("custom_topic_input"),
+            )
+            Button(
+              onClick = {
+                viewModel.addCustomRestrictedTopic(customTopicInput)
+                customTopicInput = ""
+              },
+              enabled = customTopicInput.trim().length >= 2,
+              modifier = Modifier.minimumInteractiveComponentSize().testTag("add_custom_topic_btn"),
+            ) {
+              Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+              Spacer(Modifier.width(4.dp))
+              Text(strings.addTopicLabel, maxLines = 1)
+            }
+          }
+          if (appPrefs.customRestrictedTopics.isNotEmpty()) {
+            FlowRow(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+              verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+              appPrefs.customRestrictedTopics.sorted().forEach { topic ->
+                AssistChip(
+                  onClick = { viewModel.removeCustomRestrictedTopic(topic) },
+                  label = { Text(topic, maxLines = 1) },
+                  trailingIcon = {
+                    Icon(
+                      imageVector = Icons.Filled.Close,
+                      contentDescription = strings.delete,
+                      modifier = Modifier.size(15.dp),
+                    )
+                  },
+                  modifier = Modifier.testTag("remove_custom_topic_$topic"),
+                )
+              }
+            }
+          }
+
+          HorizontalDivider()
+          OutlinedButton(
+            onClick = { showReviewFilteredDialog = true },
+            modifier = Modifier.fillMaxWidth().minimumInteractiveComponentSize().testTag("review_filtered_books_settings_btn"),
+          ) {
+            Icon(Icons.Filled.Shield, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(8.dp))
+            Text("${strings.reviewFilteredBooksLabel} (${filteredBookCandidates.size})", maxLines = 1)
+          }
+          TextButton(
+            onClick = { viewModel.restoreDefaultIslamicFilter(strings.filterDefaultsRestoredMsg) },
+            modifier = Modifier.minimumInteractiveComponentSize().testTag("restore_islamic_filter_defaults_btn"),
+          ) {
+            Icon(Icons.Filled.RestartAlt, contentDescription = null, modifier = Modifier.size(16.dp))
+            Spacer(Modifier.width(6.dp))
+            Text(strings.restoreFilterDefaultsLabel, maxLines = 1)
           }
         }
       }
@@ -802,6 +939,16 @@ fun SettingsScreen(
     )
   }
 
+  if (showReviewFilteredDialog) {
+    FilteredBooksReviewDialog(
+      candidates = filteredBookCandidates,
+      onToggleOverride = viewModel::setBookFilterOverride,
+      onDeleteDownloadedBook = viewModel::deleteDownloadedBookSafe,
+      onClearOverrides = viewModel::clearBookFilterOverrides,
+      onDismiss = { showReviewFilteredDialog = false },
+    )
+  }
+
   if (showManageSources) {
     ManageSourcesDialog(
       providers = viewModel.availableProviders,
@@ -819,12 +966,13 @@ fun SettingsScreen(
 @Composable
 private fun SettingsSectionCard(
   title: String,
+  modifier: Modifier = Modifier,
   content: @Composable () -> Unit,
 ) {
   Card(
     shape = RoundedCornerShape(20.dp),
     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
-    modifier = Modifier.fillMaxWidth(),
+    modifier = modifier.fillMaxWidth(),
   ) {
     Column(
       modifier = Modifier.padding(16.dp),

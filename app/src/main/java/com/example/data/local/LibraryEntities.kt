@@ -63,6 +63,35 @@ data class DownloadedBookEntity(
     )
 }
 
+@Entity(
+  tableName = "downloaded_book_formats",
+  primaryKeys = ["bookId", "format"],
+  indices = [
+    Index(value = ["bookId"]),
+    Index(value = ["localFilePath"]),
+    Index(value = ["fileHash"]),
+    Index(value = ["sourceUrl"]),
+  ],
+)
+data class DownloadedBookFormatEntity(
+  val bookId: String,
+  val format: String,
+  val localFilePath: String,
+  val fileSizeBytes: Long,
+  val fileHash: String? = null,
+  val sourceUrl: String? = null,
+  val downloadedAt: Long,
+  val lastReadAt: Long = 0L,
+  val currentChapterIndex: Int = 0,
+  val currentScrollOffset: Int = 0,
+  val currentPdfPage: Int = 0,
+  val totalChaptersOrPages: Int = 1,
+  val progressPercent: Float = 0f,
+  val isRtl: Boolean = false,
+  val isImported: Boolean = false,
+  val isDrmProtected: Boolean = false,
+)
+
 @Entity(tableName = "favorite_books")
 data class FavoriteBookEntity(
   @PrimaryKey val bookId: String,
@@ -338,3 +367,4 @@ data class LocalAiModelEntity(
   val isSelected: Boolean = false,
   val installedAt: Long = System.currentTimeMillis(),
 )
+

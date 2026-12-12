@@ -1,5 +1,6 @@
 package com.example.data.provider
 
+import com.example.core.model.BookItem
 import com.example.core.model.ProviderDescriptor
 import com.example.core.model.ProviderSearchResult
 import com.example.core.model.ProviderStatus
@@ -7,7 +8,10 @@ import com.example.core.model.ProviderStatusState
 import com.example.core.model.ProviderTier
 import com.example.core.model.SearchQuery
 import com.example.core.network.NetworkErrorMapper
+import com.example.core.network.executeCancellable
 import com.example.core.network.executeWithRetry
+import com.example.core.search.SearchRanker
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -25,7 +29,7 @@ data class OpdsPublicSourceConfig(
 
 /**
  * Lightweight public OPDS 1.2 & Readium OPDS 2.0 adapter supporting open digital book catalogs
- * such as Unglue.it, Kiwix ZIM/PDF Library, and Internet Archive OPDS.
+ * such as Unglue.it, Kiwix ZIM/PDF Library, and Ebooks Libres et Gratuits.
  */
 class OpdsPublicProvider(
   private val client: OkHttpClient,
@@ -47,40 +51,24 @@ class OpdsPublicProvider(
     }
 
     return try {
-      val cleanQ = query.query.trim().ifBlank { "mathematics" }
+      val cleanQ = query.query.trim().ifBlank { descriptor.primaryCategory.defaultQuery }
       val books =
-        executeWithRetry(descriptor.name) {
-          withContext(Dispatchers.IO) {
-            val builder = config.baseUrl.toHttpUrl().newBuilder()
-            config.extraParams.forEach { (k, v) -> builder.addQueryParameter(k, v) }
-            if (config.queryParamName.isNotBlank()) {
-              builder.addQueryParameter(config.queryParamName, cleanQ)
-            }
-            val targetUrl = builder.build()
-            client.newCall(Request.Builder().url(targetUrl).get().build()).execute().use { res ->
-              if (!res.isSuccessful) throw NetworkErrorMapper.fromHttpCode(res.code, descriptor.name)
-              val body = res.body?.string().orEmpty()
-              if (config.isReadiumJson || body.trimStart().startsWith("{")) {
-                OpdsAtomParser.parseReadiumOpdsJson(
-                  json = body,
-                  feedBaseUrl = targetUrl.toString(),
-                  providerId = descriptor.id,
-                  providerName = descriptor.name,
-                  tier = descriptor.tier,
-                )
-              } else {
-                OpdsAtomParser.parseAtomFeed(
-                  xml = body,
-                  feedBaseUrl = targetUrl.toString(),
-                  providerId = descriptor.id,
-                  providerName = descriptor.name,
-                  tier = descriptor.tier,
-                  defaultLanguage = config.defaultLanguage,
-                )
-              }
-            }
-          }
-        }.take(20)
+        if (config.queryParamName.isBlank()) {
+          val cachedAll =
+            staticFeedCache[descriptor.id]
+              ?: executeWithRetry(descriptor.name) {
+                fetchAndParse(cleanQ)
+              }.also { if (it.isNotEmpty()) staticFeedCache[descriptor.id] = it }
+          SearchRanker.filterCatalogItems(
+            items = cachedAll,
+            query = SearchQuery(query = cleanQ),
+            maxItems = 20,
+          )
+        } else {
+          executeWithRetry(descriptor.name) {
+            fetchAndParse(cleanQ)
+          }.take(20)
+        }
 
       val elapsed = System.currentTimeMillis() - startMs
       ProviderSearchResult(
@@ -112,11 +100,56 @@ class OpdsPublicProvider(
             providerId = descriptor.id,
             providerName = descriptor.name,
             tier = descriptor.tier,
-            state = if (failure.isOfflineOrDns) ProviderStatusState.OFFLINE else ProviderStatusState.ERROR,
+            state =
+              when {
+                failure.isRateLimit -> ProviderStatusState.RATE_LIMITED
+                failure.isOfflineOrDns -> ProviderStatusState.OFFLINE
+                else -> ProviderStatusState.ERROR
+              },
             message = failure.userMessage,
             latencyMs = System.currentTimeMillis() - startMs,
           ),
       )
+    }
+  }
+
+  private suspend fun fetchAndParse(cleanQ: String): List<BookItem> =
+    withContext(Dispatchers.IO) {
+      val builder = config.baseUrl.toHttpUrl().newBuilder()
+      config.extraParams.forEach { (k, v) -> builder.addQueryParameter(k, v) }
+      if (config.queryParamName.isNotBlank()) {
+        builder.addQueryParameter(config.queryParamName, cleanQ)
+      }
+      val targetUrl = builder.build()
+      client.newCall(Request.Builder().url(targetUrl).get().build()).executeCancellable { res ->
+        if (!res.isSuccessful) throw NetworkErrorMapper.fromHttpCode(res.code, descriptor.name)
+        val body = res.body?.string().orEmpty()
+        if (config.isReadiumJson || body.trimStart().startsWith("{")) {
+          OpdsAtomParser.parseReadiumOpdsJson(
+            json = body,
+            feedBaseUrl = targetUrl.toString(),
+            providerId = descriptor.id,
+            providerName = descriptor.name,
+            tier = descriptor.tier,
+          )
+        } else {
+          OpdsAtomParser.parseAtomFeed(
+            xml = body,
+            feedBaseUrl = targetUrl.toString(),
+            providerId = descriptor.id,
+            providerName = descriptor.name,
+            tier = descriptor.tier,
+            defaultLanguage = config.defaultLanguage,
+          )
+        }
+      }
+    }
+
+  companion object {
+    private val staticFeedCache = ConcurrentHashMap<String, List<BookItem>>()
+
+    fun clearSessionCache() {
+      staticFeedCache.clear()
     }
   }
 }

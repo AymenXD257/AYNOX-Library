@@ -27,6 +27,71 @@ class ReaderRepository(private val libraryDao: LibraryDao) {
   suspend fun getBook(bookId: String): DownloadedBookEntity? =
     libraryDao.getDownloadedBook(bookId)
 
+  suspend fun getBookForFormat(
+    bookId: String,
+    preferredFormat: String = "",
+  ): DownloadedBookEntity? {
+    val primary = libraryDao.getDownloadedBook(bookId)
+    val cleanFormat = preferredFormat.trim().uppercase()
+    if (cleanFormat.isBlank()) {
+      if (primary != null && java.io.File(primary.localFilePath).exists()) {
+        return primary
+      }
+      val anyFmt = libraryDao.getDownloadedFormatsForBook(bookId)
+        .firstOrNull { java.io.File(it.localFilePath).exists() }
+      return if (anyFmt != null) mergeBookWithFormat(primary, bookId, anyFmt) else primary
+    }
+
+    val fmtEntity = libraryDao.getDownloadedFormat(bookId, cleanFormat)
+    if (fmtEntity != null) {
+      return mergeBookWithFormat(primary, bookId, fmtEntity)
+    }
+    if (primary != null && primary.format.equals(cleanFormat, ignoreCase = true)) {
+      return primary
+    }
+    // Requested format was deleted/missing; fall back to another downloaded format if any exists
+    val fallbackFmt =
+      libraryDao.getDownloadedFormatsForBook(bookId)
+        .firstOrNull { java.io.File(it.localFilePath).exists() }
+    return if (fallbackFmt != null) mergeBookWithFormat(primary, bookId, fallbackFmt) else primary
+  }
+
+  private fun mergeBookWithFormat(
+    primary: DownloadedBookEntity?,
+    bookId: String,
+    fmt: com.example.data.local.DownloadedBookFormatEntity,
+  ): DownloadedBookEntity =
+    (primary ?: DownloadedBookEntity(
+      bookId = bookId,
+      title = bookId,
+      authors = "",
+      language = "en",
+      providerId = "unknown",
+      providerName = "AYNOX",
+      tier = "FREE",
+      format = fmt.format,
+      localFilePath = fmt.localFilePath,
+      coverUrl = null,
+      fileSizeBytes = fmt.fileSizeBytes,
+      downloadedAt = fmt.downloadedAt,
+    )).copy(
+      format = fmt.format,
+      localFilePath = fmt.localFilePath,
+      fileSizeBytes = fmt.fileSizeBytes,
+      fileHash = fmt.fileHash,
+      sourceUrl = fmt.sourceUrl,
+      downloadedAt = fmt.downloadedAt,
+      lastReadAt = fmt.lastReadAt,
+      currentChapterIndex = fmt.currentChapterIndex,
+      currentScrollOffset = fmt.currentScrollOffset,
+      currentPdfPage = fmt.currentPdfPage,
+      totalChaptersOrPages = fmt.totalChaptersOrPages,
+      progressPercent = fmt.progressPercent,
+      isRtl = fmt.isRtl,
+      isImported = fmt.isImported,
+      isDrmProtected = fmt.isDrmProtected,
+    )
+
   fun observeBookmarks(bookId: String): Flow<List<BookmarkEntity>> =
     libraryDao.observeBookmarks(bookId)
 
@@ -47,15 +112,33 @@ class ReaderRepository(private val libraryDao: LibraryDao) {
     totalCount: Int,
     progressPercent: Float,
     isRtl: Boolean,
+    format: String = "",
   ) {
+    val now = System.currentTimeMillis()
+    val clampedTotal = totalCount.coerceAtLeast(1)
+    val clampedProgress = progressPercent.coerceIn(0f, 1f)
+    val cleanFormat = format.trim().uppercase()
+    if (cleanFormat.isNotEmpty()) {
+      libraryDao.updateFormatReadingProgress(
+        bookId = bookId,
+        format = cleanFormat,
+        chapterIndex = chapterIndex,
+        scrollOffset = scrollOffset,
+        pdfPage = pdfPage,
+        totalCount = clampedTotal,
+        progress = clampedProgress,
+        lastReadAt = now,
+        isRtl = isRtl,
+      )
+    }
     libraryDao.updateReadingProgress(
       bookId = bookId,
       chapterIndex = chapterIndex,
       scrollOffset = scrollOffset,
       pdfPage = pdfPage,
-      totalCount = totalCount.coerceAtLeast(1),
-      progress = progressPercent.coerceIn(0f, 1f),
-      lastReadAt = System.currentTimeMillis(),
+      totalCount = clampedTotal,
+      progress = clampedProgress,
+      lastReadAt = now,
       isRtl = isRtl,
     )
   }

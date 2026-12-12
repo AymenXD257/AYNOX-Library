@@ -117,7 +117,15 @@ class AiAssistantViewModel(
   val modelTransfers: StateFlow<Map<String, ModelTransferStatus>> = modelManager.transfers
   val engineStatus: StateFlow<LocalEngineStatusSnapshot> = localEngine.status
   private val _deviceCapabilities =
-    MutableStateFlow(DeviceAiCapabilityInspector.inspect(container.appContext))
+    MutableStateFlow(
+      DeviceAiCapabilities(
+        totalRamMb = 4096,
+        availableRamMb = 2048,
+        availableStorageBytes = 0L,
+        totalStorageBytes = 0L,
+        supportedAbis = android.os.Build.SUPPORTED_ABIS.toList(),
+      ),
+    )
   val deviceCapabilities: StateFlow<DeviceAiCapabilities> = _deviceCapabilities.asStateFlow()
   private val _modelStatusMessage = MutableStateFlow<String?>(null)
   val modelStatusMessage: StateFlow<String?> = _modelStatusMessage.asStateFlow()
@@ -184,6 +192,9 @@ class AiAssistantViewModel(
   private val extractionCache = mutableMapOf<String, BookExtractionResult>()
 
   init {
+    viewModelScope.launch(Dispatchers.IO) {
+      _deviceCapabilities.value = DeviceAiCapabilityInspector.inspect(container.appContext)
+    }
     viewModelScope.launch {
       downloadedBooks.collect { list ->
         val current = _selectedBookId.value

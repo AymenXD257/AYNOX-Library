@@ -1,6 +1,7 @@
 package com.example.ui.components
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -49,10 +50,12 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -64,6 +67,20 @@ import com.example.core.model.ProviderDescriptor
 import com.example.core.model.SourceAccessType
 import com.example.core.model.SourceFunctionalityStatus
 import com.example.core.recommendation.IslamicSubcategory
+
+private val SpotlightShape16 = RoundedCornerShape(16.dp)
+private val CategoryCardShape18 = RoundedCornerShape(18.dp)
+private val CategoryIconShape12 = RoundedCornerShape(12.dp)
+private val CatBadgeShape8 = RoundedCornerShape(8.dp)
+private val CatBadgeShape6 = RoundedCornerShape(6.dp)
+
+private fun formatSingleIntArg(template: String, value: Int): String {
+  val dIdx = template.indexOf("%d")
+  if (dIdx >= 0) return template.substring(0, dIdx) + value + template.substring(dIdx + 2)
+  val pIdx = template.indexOf("%1\$d")
+  if (pIdx >= 0) return template.substring(0, pIdx) + value + template.substring(pIdx + 4)
+  return String.format(java.util.Locale.US, template, value)
+}
 
 internal data class CategoryVisualSpec(
   val icon: ImageVector,
@@ -135,22 +152,22 @@ fun FeaturedLibrariesStrip(
         fontWeight = FontWeight.Bold,
       )
     }
-    Row(
-      modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+    LazyRow(
+      modifier = Modifier.fillMaxWidth(),
       horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-      featuredSpotlights.forEach { spot ->
+      items(featuredSpotlights, key = { it.id }, contentType = { "featured_spotlight" }) { spot ->
         val spec = categoryVisualSpec(spot.category)
+        val surfaceHigh = MaterialTheme.colorScheme.surfaceContainerHigh
+        val spotBorder = remember(spec.accentColor) { BorderStroke(1.dp, spec.accentColor.copy(alpha = 0.35f)) }
+        val spotBg = remember(surfaceHigh, spec.accentColor) { lerp(surfaceHigh, spec.accentColor, 0.10f) }
         Card(
-          shape = RoundedCornerShape(16.dp),
-          colors = CardDefaults.cardColors(containerColor = spec.accentColor.copy(alpha = 0.12f)),
-          border = BorderStroke(1.dp, spec.accentColor.copy(alpha = 0.28f)),
-          modifier =
-            Modifier
-              .width(168.dp)
-              .clip(RoundedCornerShape(16.dp))
-              .clickable { onOpenCategoryAndSearch(spot.category, spot.query) }
-              .testTag("featured_library_${spot.id}"),
+          onClick = { onOpenCategoryAndSearch(spot.category, spot.query) },
+          shape = SpotlightShape16,
+          colors = CardDefaults.cardColors(containerColor = spotBg),
+          border = spotBorder,
+          elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
+          modifier = Modifier.width(168.dp).testTag("featured_library_${spot.id}"),
         ) {
           Column(
             modifier = Modifier.padding(12.dp),
@@ -181,9 +198,11 @@ fun FeaturedLibrariesStrip(
               maxLines = 1,
               overflow = TextOverflow.Ellipsis,
             )
-            Surface(
-              shape = RoundedCornerShape(6.dp),
-              color = MaterialTheme.colorScheme.surface.copy(alpha = 0.78f),
+            Box(
+              modifier =
+                Modifier
+                  .background(MaterialTheme.colorScheme.surfaceContainer, CatBadgeShape6)
+                  .padding(horizontal = 6.dp, vertical = 2.dp),
             ) {
               Text(
                 text = spot.accessLabel,
@@ -192,7 +211,6 @@ fun FeaturedLibrariesStrip(
                 maxLines = 1,
                 softWrap = false,
                 overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
               )
             }
           }
@@ -209,20 +227,21 @@ fun LibraryCategoryGridCard(
   enabledCount: Int,
   onClick: () -> Unit,
   modifier: Modifier = Modifier,
+  localBookCount: Int = 0,
 ) {
   val strings = LocalAynoxStrings.current
   val lang = strings.inferredLanguage()
   val spec = categoryVisualSpec(category)
+  val outlineColor = MaterialTheme.colorScheme.outline
+  val cardBorder = remember(outlineColor) { BorderStroke(1.dp, outlineColor.copy(alpha = 0.50f)) }
 
   Card(
-    shape = RoundedCornerShape(18.dp),
-    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f)),
-    border = BorderStroke(1.dp, spec.accentColor.copy(alpha = 0.25f)),
-    modifier =
-      modifier
-        .clip(RoundedCornerShape(18.dp))
-        .clickable(onClick = onClick)
-        .testTag("category_card_${category.id}"),
+    onClick = onClick,
+    shape = CategoryCardShape18,
+    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
+    border = cardBorder,
+    elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
+    modifier = modifier.testTag("category_card_${category.id}"),
   ) {
     Column(
       modifier = Modifier.fillMaxWidth().padding(14.dp),
@@ -233,33 +252,34 @@ fun LibraryCategoryGridCard(
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
       ) {
-        Surface(
-          shape = RoundedCornerShape(12.dp),
-          color = spec.accentColor.copy(alpha = 0.16f),
-          modifier = Modifier.size(38.dp),
+        Box(
+          modifier =
+            Modifier
+              .size(38.dp)
+              .background(spec.accentColor.copy(alpha = 0.16f), CategoryIconShape12),
+          contentAlignment = Alignment.Center,
         ) {
-          Box(contentAlignment = Alignment.Center) {
-            Icon(
-              imageVector = spec.icon,
-              contentDescription = null,
-              tint = spec.accentColor,
-              modifier = Modifier.size(20.dp),
-            )
-          }
+          Icon(
+            imageVector = spec.icon,
+            contentDescription = null,
+            tint = spec.accentColor,
+            modifier = Modifier.size(20.dp),
+          )
         }
-        Surface(
-          shape = RoundedCornerShape(8.dp),
-          color = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f),
+        Box(
+          modifier =
+            Modifier
+              .background(MaterialTheme.colorScheme.surfaceContainer, CatBadgeShape8)
+              .padding(horizontal = 7.dp, vertical = 3.dp),
         ) {
           Text(
-            text = strings.sourcesCountFormat.format(sourceCount),
+            text = formatSingleIntArg(strings.sourcesCountFormat, sourceCount),
             style = MaterialTheme.typography.labelSmall,
             fontWeight = FontWeight.SemiBold,
             color = spec.accentColor,
             maxLines = 1,
             softWrap = false,
             overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
           )
         }
       }
@@ -278,11 +298,24 @@ fun LibraryCategoryGridCard(
         maxLines = 2,
         overflow = TextOverflow.Ellipsis,
       )
-      Text(
-        text = "$enabledCount / $sourceCount active",
-        style = MaterialTheme.typography.labelSmall,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-      )
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Text(
+          text = "$enabledCount / $sourceCount active",
+          style = MaterialTheme.typography.labelSmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Text(
+          text = formatSingleIntArg(strings.extra.availableBooksCountFormat, localBookCount),
+          style = MaterialTheme.typography.labelSmall,
+          fontWeight = FontWeight.SemiBold,
+          color = spec.accentColor,
+          modifier = Modifier.testTag("category_book_count_${category.id}"),
+        )
+      }
     }
   }
 }
@@ -303,16 +336,20 @@ fun CategoryDetailHeader(
   modifier: Modifier = Modifier,
   selectedIslamicSubcategory: IslamicSubcategory = IslamicSubcategory.ALL,
   onSelectIslamicSubcategory: (IslamicSubcategory) -> Unit = {},
+  localBookCount: Int = 0,
 ) {
   val strings = LocalAynoxStrings.current
   val lang = strings.inferredLanguage()
   val spec = categoryVisualSpec(category)
-  val enabledProviders = categoryProviders.filter { it.id !in disabledProviderIds }
+  val enabledCount =
+    remember(categoryProviders, disabledProviderIds) {
+      categoryProviders.count { it.id !in disabledProviderIds }
+    }
 
   Surface(
     shape = RoundedCornerShape(20.dp),
-    color = spec.accentColor.copy(alpha = 0.09f),
-    border = BorderStroke(1.dp, spec.accentColor.copy(alpha = 0.25f)),
+    color = lerp(MaterialTheme.colorScheme.surfaceContainerHigh, spec.accentColor, 0.08f),
+    border = BorderStroke(1.dp, spec.accentColor.copy(alpha = 0.35f)),
     modifier = modifier.fillMaxWidth().testTag("category_detail_header"),
   ) {
     Column(
@@ -355,7 +392,7 @@ fun CategoryDetailHeader(
             overflow = TextOverflow.Ellipsis,
           )
           Text(
-            text = "${enabledProviders.size} / ${categoryProviders.size} ${strings.sourcesCountFormat.format(categoryProviders.size).substringAfter(" ")}",
+            text = "$enabledCount / ${categoryProviders.size} ${strings.sourcesCountFormat.format(categoryProviders.size).substringAfter(" ")} • ${strings.extra.availableBooksCountFormat.format(localBookCount)}",
             style = MaterialTheme.typography.labelSmall,
             color = spec.accentColor,
           )
@@ -435,11 +472,11 @@ fun CategoryDetailHeader(
         style = MaterialTheme.typography.labelMedium,
         fontWeight = FontWeight.SemiBold,
       )
-      Row(
-        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+      LazyRow(
+        modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(6.dp),
       ) {
-        categoryProviders.forEach { provider ->
+        items(categoryProviders, key = { it.id }, contentType = { "category_source_chip" }) { provider ->
           val isSelected = provider.id in selectedProviderIds
           val isDisabled = provider.id in disabledProviderIds
           FilterChip(

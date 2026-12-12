@@ -60,6 +60,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -177,7 +178,7 @@ fun AboutScreen(
                     Surface(
                       shape = RoundedCornerShape(10.dp),
                       color = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f),
-                      modifier = Modifier.testTag("about_version_badge"),
+                      modifier = Modifier.semantics(mergeDescendants = true) {}.testTag("about_version_badge"),
                     ) {
                       Text(
                         text =

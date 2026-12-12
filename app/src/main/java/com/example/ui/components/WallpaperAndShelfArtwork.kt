@@ -111,13 +111,15 @@ fun AppWallpaperLayer(
         contentScale = ContentScale.Crop,
         modifier = Modifier.fillMaxSize(),
       )
+      val scrimColor =
+        MaterialTheme.colorScheme.background.copy(
+          alpha = if (isDarkTheme) 0.74f else 0.78f,
+        )
       Box(
         modifier =
           Modifier
             .fillMaxSize()
-            .background(
-              if (isDarkTheme) Color(0xBD090D1A) else Color(0xC8F7F8FD),
-            ),
+            .background(scrimColor),
       )
     }
     return
@@ -130,13 +132,15 @@ fun AppWallpaperLayer(
       preset = preset,
       modifier = Modifier.fillMaxSize(),
     )
-    // Readability scrim tailored to Light vs Dark mode
+    // Readability scrim tailored to active theme polarity
     Box(
       modifier =
         Modifier
           .fillMaxSize()
           .background(
-            if (isDarkTheme) Color(0xA60B0F1E) else Color(0xBAFFFFFF),
+            MaterialTheme.colorScheme.background.copy(
+              alpha = if (isDarkTheme) 0.65f else 0.73f,
+            ),
           ),
     )
   }
@@ -152,7 +156,7 @@ fun WallpaperPresetArtwork(
     val h = size.height
     when (preset) {
       WallpaperPreset.NONE -> {
-        drawRect(Color(0xFF141827))
+        drawRect(Color.Transparent)
       }
       WallpaperPreset.GALAXY_NEBULA -> {
         drawRect(

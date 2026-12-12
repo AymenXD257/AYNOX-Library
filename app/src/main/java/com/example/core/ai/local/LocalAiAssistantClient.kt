@@ -7,7 +7,10 @@ import com.example.data.repository.AiAssistantClient
 import com.example.data.repository.AiSchemaKind
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.map
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -75,7 +78,7 @@ class LocalAiAssistantClient(
         } else {
           560
         }
-      try {
+      emitAll(
         llmEngine
           .streamCompletion(
             modelId = active.modelId,
@@ -87,24 +90,26 @@ class LocalAiAssistantClient(
             conversationHistory = history,
             sessionKey = "${sessionKey}_${mode.name}",
             maxOutputTokens = maxOut,
-            temperature = if (mode == LocalAssistantMode.MATH_HELPER || mode == LocalAssistantMode.CODE_HELPER) 0.25 else 0.45,
+            temperature = 0.7,
+            topP = 0.8,
+            topK = 20,
             enableThinking = false,
           )
-          .collect { ev ->
+          .map<LocalLlmStreamEvent, LocalAiChatEvent> { ev ->
             when (ev) {
-              is LocalLlmStreamEvent.Loading -> emit(LocalAiChatEvent.LoadingModel(ev.modelName))
-              is LocalLlmStreamEvent.Thinking -> emit(LocalAiChatEvent.Thinking(ev.modelName))
-              is LocalLlmStreamEvent.Delta -> emit(LocalAiChatEvent.ContentDelta(ev.accumulatedText, active.displayName))
+              is LocalLlmStreamEvent.Loading -> LocalAiChatEvent.LoadingModel(ev.modelName)
+              is LocalLlmStreamEvent.Thinking -> LocalAiChatEvent.Thinking(ev.modelName)
+              is LocalLlmStreamEvent.Delta -> LocalAiChatEvent.ContentDelta(ev.accumulatedText, active.displayName)
               is LocalLlmStreamEvent.Completed ->
-                emit(LocalAiChatEvent.Completed(ev.fullText, modelName = active.displayName, usedNativeWeights = true))
+                LocalAiChatEvent.Completed(ev.fullText, modelName = active.displayName, usedNativeWeights = true)
             }
           }
-      } catch (c: CancellationException) {
-        throw c
-      } catch (t: Throwable) {
-        val msg = t.localizedMessage?.takeIf { it.isNotBlank() } ?: "Local model inference failed."
-        emit(LocalAiChatEvent.Failed(msg, t))
-      }
+          .catch { t ->
+            if (t is CancellationException) throw t
+            val msg = t.localizedMessage?.takeIf { it.isNotBlank() } ?: "Local model inference failed."
+            emit(LocalAiChatEvent.Failed(msg, t))
+          },
+      )
     }
 
   override suspend fun generateStructuredGuidance(prompt: String): String {
@@ -196,11 +201,13 @@ class LocalAiAssistantClient(
           modelName = active.displayName,
           modelPath = active.filePath,
           minRamMb = active.minRamMb,
-          systemInstruction = "You are AYNOX Local AI running on-device. Answer clearly and concisely in the same language as the user (Arabic, French, or English).",
+          systemInstruction = AYNOX_BASE_SYSTEM_PROMPT,
           userPrompt = prompt,
           sessionKey = "quick_text",
           maxOutputTokens = 560,
-          temperature = 0.4,
+          temperature = 0.7,
+          topP = 0.8,
+          topK = 20,
         )
       return res.getOrElse { throw it }.takeIf { it.isNotBlank() }
         ?: throw IllegalStateException("${active.displayName} returned an empty response.")
@@ -221,11 +228,13 @@ class LocalAiAssistantClient(
           modelName = active.displayName,
           modelPath = active.filePath,
           minRamMb = active.minRamMb,
-          systemInstruction = "You are AYNOX Local AI running on-device. Summarize clearly in the same language as the passage (Arabic, French, or English).",
+          systemInstruction = "$AYNOX_BASE_SYSTEM_PROMPT Summarize the passage clearly in the user's language.",
           userPrompt = prompt,
           sessionKey = "stream_summary",
           maxOutputTokens = 640,
-          temperature = 0.35,
+          temperature = 0.7,
+          topP = 0.8,
+          topK = 20,
           enableThinking = false,
         )
         .collect { ev ->
@@ -264,7 +273,9 @@ class LocalAiAssistantClient(
           conversationHistory = history,
           sessionKey = "study_${mode.name}",
           maxOutputTokens = maxOut,
-          temperature = 0.35,
+          temperature = 0.7,
+          topP = 0.8,
+          topK = 20,
         )
       val text = res.getOrElse { throw it }
       if (text.isNotBlank()) {
@@ -275,34 +286,27 @@ class LocalAiAssistantClient(
     return synthesizeQuickStudyResponse("$clean\n[Mode:${mode.name} Lang:$languageHint]") to false
   }
 
-  private fun buildChatSystemInstruction(
-    active: LocalAiModelEntity,
+  internal fun buildChatSystemInstruction(
+    @Suppress("UNUSED_PARAMETER") active: LocalAiModelEntity,
     mode: LocalAssistantMode,
-    languageHint: String,
-  ): String {
-    val langRule =
-      when (languageHint.lowercase()) {
-        "ar" -> "Respond naturally in clear Arabic (العربية) when asked in Arabic, or match the language of the user's message."
-        "fr" -> "Respond naturally in clear French (français) when asked in French, or match the language of the user's message."
-        else -> "Always reply naturally in the exact same language as the user's question (Arabic, French, or English)."
-      }
-    val modeRule =
-      when (mode) {
-        LocalAssistantMode.MATH_HELPER ->
-          "Act as an expert mathematics tutor. State the relevant definition or formula, show clear step-by-step calculations, and check the final result."
-        LocalAssistantMode.CODE_HELPER ->
-          "Act as a practical software engineering tutor. Explain concepts clearly, write clean runnable code examples, and summarize edge cases and complexity."
-        LocalAssistantMode.EXPLAIN_TEXT ->
-          "Explain passages clearly in plain language, break down core arguments, and define difficult terminology."
-        LocalAssistantMode.STUDY_EXERCISES ->
-          "Generate 3 to 5 clear study practice questions tailored to the topic, along with concise answers or solution hints."
-        LocalAssistantMode.GENERAL_OFFLINE ->
-          "Answer questions directly, helpfully, and accurately using structured explanations and concrete examples. Only state you are unsure if key context is genuinely missing, and explain briefly what is needed."
-      }
-    return "You are AYNOX AI (${active.displayName.substringBefore(" (")}), a helpful offline assistant inside AYNOX-Library. $modeRule $langRule"
-  }
+    @Suppress("UNUSED_PARAMETER") languageHint: String,
+  ): String =
+    when (mode) {
+      LocalAssistantMode.GENERAL_OFFLINE -> AYNOX_BASE_SYSTEM_PROMPT
+      LocalAssistantMode.MATH_HELPER ->
+        "$AYNOX_BASE_SYSTEM_PROMPT Show the formula, clear step-by-step math calculations, and verify the answer."
+      LocalAssistantMode.CODE_HELPER ->
+        "$AYNOX_BASE_SYSTEM_PROMPT Provide clean runnable code examples and explain key logic clearly."
+      LocalAssistantMode.EXPLAIN_TEXT ->
+        "$AYNOX_BASE_SYSTEM_PROMPT Break down passages in plain language and define unfamiliar terms."
+      LocalAssistantMode.STUDY_EXERCISES ->
+        "$AYNOX_BASE_SYSTEM_PROMPT Generate 3 to 5 clear practice questions with concise answers."
+    }
 
   companion object {
+    internal const val AYNOX_BASE_SYSTEM_PROMPT =
+      "You are AYNOX AI, a friendly and helpful multilingual assistant. Answer the user's actual question directly and clearly. Respond in the user's language. For greetings, greet naturally. For simple questions, provide direct answers. Explain difficult topics step by step. Never apologize unnecessarily or ask for clarification when the question is already clear. If you genuinely do not know something, say so honestly."
+
     internal fun extractJsonObject(raw: String): String? {
       val cleaned =
         raw.trim()

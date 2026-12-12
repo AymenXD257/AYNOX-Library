@@ -11,7 +11,9 @@ import com.example.core.model.ProviderStatusState
 import com.example.core.model.ProviderTier
 import com.example.core.model.SearchField
 import com.example.core.model.SearchQuery
+import com.example.core.network.CoverUrlHelper
 import com.example.core.network.NetworkErrorMapper
+import com.example.core.network.executeCancellable
 import com.example.core.network.executeWithRetry
 import java.io.ByteArrayInputStream
 import java.util.concurrent.ConcurrentHashMap
@@ -156,16 +158,15 @@ class RestCatalogProvider(
     }
   }
 
-  private fun httpGet(url: String): String {
-    client.newCall(Request.Builder().url(url).get().build()).execute().use { res ->
+  private suspend fun httpGet(url: String): String =
+    client.newCall(Request.Builder().url(url).get().build()).executeCancellable { res ->
       if (!res.isSuccessful) throw NetworkErrorMapper.fromHttpCode(res.code, descriptor.name)
-      return res.body?.string().orEmpty()
+      res.body?.string().orEmpty()
     }
-  }
 
-  private fun searchOpenStax(cleanQ: String): List<BookItem> {
+  private suspend fun searchOpenStax(cleanQ: String): List<BookItem> {
     val all =
-      staticCatalogCache.getOrPut(descriptor.id) {
+      staticCatalogCache[descriptor.id] ?: run {
         val body = httpGet(config.endpointUrl)
         val root = JSONObject(body)
         val booksArr = root.optJSONArray("books") ?: JSONArray()
@@ -178,7 +179,7 @@ class RestCatalogProvider(
           val slug = obj.optString("slug")
           val desc = obj.optString("description").replace(Regex("<[^>]+>"), " ").trim().takeIf { it.isNotBlank() }
           val pdfUrl = obj.optString("high_resolution_pdf_url").ifBlank { obj.optString("low_resolution_pdf_url") }.takeIf { it.startsWith("http") }
-          val cover = obj.optString("cover_url").takeIf { it.startsWith("http") }
+          val cover = CoverUrlHelper.normalizeCoverUrl(obj.optString("cover_url"))
           val lang = obj.optString("language", "en").take(2).lowercase()
           val subjects = mutableListOf<String>()
           val subjArr = obj.optJSONArray("subjects")
@@ -209,13 +210,13 @@ class RestCatalogProvider(
             )
         }
         list
-      }
+      }.also { if (it.isNotEmpty()) staticCatalogCache[descriptor.id] = it }
     return localFilter(all, cleanQ)
   }
 
-  private fun searchOpenTextbookLibrary(cleanQ: String): List<BookItem> {
+  private suspend fun searchOpenTextbookLibrary(cleanQ: String): List<BookItem> {
     val all =
-      staticCatalogCache.getOrPut(descriptor.id) {
+      staticCatalogCache[descriptor.id] ?: run {
         val body = httpGet(config.endpointUrl)
         val root = JSONObject(body)
         val dataArr = root.optJSONArray("data") ?: JSONArray()
@@ -279,11 +280,11 @@ class RestCatalogProvider(
             )
         }
         list
-      }
+      }.also { if (it.isNotEmpty()) staticCatalogCache[descriptor.id] = it }
     return localFilter(all, cleanQ)
   }
 
-  private fun searchArxiv(cleanQ: String, query: SearchQuery): List<BookItem> {
+  private suspend fun searchArxiv(cleanQ: String, query: SearchQuery): List<BookItem> {
     val start = ((query.page - 1).coerceAtLeast(0)) * 15
     val prefix =
       when (query.field) {
@@ -359,7 +360,7 @@ class RestCatalogProvider(
     return out
   }
 
-  private fun searchZenodo(cleanQ: String, query: SearchQuery): List<BookItem> {
+  private suspend fun searchZenodo(cleanQ: String, query: SearchQuery): List<BookItem> {
     val url =
       config.endpointUrl.toHttpUrl().newBuilder()
         .addQueryParameter("q", cleanQ)
@@ -401,6 +402,25 @@ class RestCatalogProvider(
         }
       }
       val htmlUrl = hit.optJSONObject("links")?.optString("self_html")?.takeIf { it.startsWith("http") }
+      val stats = hit.optJSONObject("stats")
+      val views =
+        if (stats != null && stats.has("views") && !stats.isNull("views")) {
+          stats.optInt("views", 0).takeIf { it > 0 }
+        } else {
+          null
+        }
+      val dlCount =
+        if (stats != null && stats.has("downloads") && !stats.isNull("downloads")) {
+          stats.optInt("downloads", 0).takeIf { it > 0 }
+        } else {
+          null
+        }
+      val thumbs = hit.optJSONObject("links")?.optJSONObject("thumbs")
+      val zenodoThumb =
+        CoverUrlHelper.normalizeCoverUrl(
+          thumbs?.optString("250")?.ifBlank { thumbs.optString("100") }
+            ?: hit.optJSONObject("links")?.optString("thumb250"),
+        )
       out +=
         BookItem(
           id = "zenodo_$id",
@@ -414,16 +434,21 @@ class RestCatalogProvider(
           subjects = listOf("Open Science"),
           language = meta.optString("language", "en").take(2).lowercase().ifBlank { "en" },
           publishedDate = meta.optString("publication_date").take(10).takeIf { it.isNotBlank() },
+          coverUrl = zenodoThumb,
           downloadOptions = downloads.take(2),
           previewUrl = htmlUrl,
           isFree = true,
           accessLabel = if (downloads.isNotEmpty()) "Zenodo • Open File" else "Zenodo • Record",
+          viewsCount = views,
+          viewsSource = if (views != null) "Zenodo" else null,
+          downloadCount = dlCount,
+          downloadsSource = if (dlCount != null) "Zenodo" else null,
         )
     }
     return out
   }
 
-  private fun searchInspireHep(cleanQ: String, query: SearchQuery): List<BookItem> {
+  private suspend fun searchInspireHep(cleanQ: String, query: SearchQuery): List<BookItem> {
     val url =
       config.endpointUrl.toHttpUrl().newBuilder()
         .addQueryParameter("q", cleanQ)
@@ -470,7 +495,7 @@ class RestCatalogProvider(
     return out
   }
 
-  private fun searchNasaNtrs(cleanQ: String, query: SearchQuery): List<BookItem> {
+  private suspend fun searchNasaNtrs(cleanQ: String, query: SearchQuery): List<BookItem> {
     val url =
       config.endpointUrl.toHttpUrl().newBuilder()
         .addQueryParameter("q", cleanQ)
@@ -520,7 +545,7 @@ class RestCatalogProvider(
     return out
   }
 
-  private fun searchEric(cleanQ: String, query: SearchQuery): List<BookItem> {
+  private suspend fun searchEric(cleanQ: String, query: SearchQuery): List<BookItem> {
     val start = ((query.page - 1).coerceAtLeast(0)) * 15
     val url =
       config.endpointUrl.toHttpUrl().newBuilder()
@@ -566,7 +591,7 @@ class RestCatalogProvider(
     return out
   }
 
-  private fun searchOsti(cleanQ: String, query: SearchQuery): List<BookItem> {
+  private suspend fun searchOsti(cleanQ: String, query: SearchQuery): List<BookItem> {
     val url =
       config.endpointUrl.toHttpUrl().newBuilder()
         .addQueryParameter("q", cleanQ)
@@ -622,7 +647,7 @@ class RestCatalogProvider(
     return out
   }
 
-  private fun searchWorldBank(cleanQ: String, query: SearchQuery): List<BookItem> {
+  private suspend fun searchWorldBank(cleanQ: String, query: SearchQuery): List<BookItem> {
     val start = ((query.page - 1).coerceAtLeast(0)) * 15
     val url =
       config.endpointUrl.toHttpUrl().newBuilder()
@@ -664,7 +689,7 @@ class RestCatalogProvider(
     return out
   }
 
-  private fun searchEuropePmc(cleanQ: String, query: SearchQuery): List<BookItem> {
+  private suspend fun searchEuropePmc(cleanQ: String, query: SearchQuery): List<BookItem> {
     val url =
       config.endpointUrl.toHttpUrl().newBuilder()
         .addQueryParameter("query", "$cleanQ AND OPEN_ACCESS:y")
@@ -684,6 +709,7 @@ class RestCatalogProvider(
       val authors = item.optString("authorString").split(",").map { it.trim() }.filter { it.isNotBlank() }.take(4)
       val pdfUrl = if (pmcid.isNotBlank()) "https://europepmc.org/backend/ptpmcrender.fcgi?accid=$pmcid&blobtype=pdf" else null
       val downloads = if (pdfUrl != null) listOf(BookDownloadOption(BookFormat.PDF, pdfUrl, "application/pdf", "PDF")) else emptyList()
+      val citedBy = item.optInt("citedByCount", 0).takeIf { it > 0 }
       out +=
         BookItem(
           id = "epmc_$id",
@@ -701,12 +727,14 @@ class RestCatalogProvider(
           previewUrl = "https://europepmc.org/article/MED/$id",
           isFree = true,
           accessLabel = if (downloads.isNotEmpty()) "Europe PMC • Open PDF" else "Europe PMC • Open Access",
+          citationsOrReadsCount = citedBy,
+          citationsSource = if (citedBy != null) "Europe PMC Citations" else null,
         )
     }
     return out
   }
 
-  private fun searchPubMedBookshelf(cleanQ: String, query: SearchQuery): List<BookItem> {
+  private suspend fun searchPubMedBookshelf(cleanQ: String, query: SearchQuery): List<BookItem> {
     val base = config.endpointUrl.trimEnd('/')
     val start = ((query.page - 1).coerceAtLeast(0)) * 12
     val esearchUrl =
@@ -761,7 +789,7 @@ class RestCatalogProvider(
     return out
   }
 
-  private fun searchPlos(cleanQ: String, query: SearchQuery): List<BookItem> {
+  private suspend fun searchPlos(cleanQ: String, query: SearchQuery): List<BookItem> {
     val start = ((query.page - 1).coerceAtLeast(0)) * 15
     val url =
       config.endpointUrl.toHttpUrl().newBuilder()
@@ -805,9 +833,9 @@ class RestCatalogProvider(
     return out
   }
 
-  private fun searchRxiv(cleanQ: String, kind: RestCatalogKind): List<BookItem> {
+  private suspend fun searchRxiv(cleanQ: String, kind: RestCatalogKind): List<BookItem> {
     val all =
-      staticCatalogCache.getOrPut(descriptor.id) {
+      staticCatalogCache[descriptor.id] ?: run {
         val body = httpGet(config.endpointUrl)
         val collection = JSONObject(body).optJSONArray("collection") ?: JSONArray()
         val list = mutableListOf<BookItem>()
@@ -818,8 +846,9 @@ class RestCatalogProvider(
           val doi = obj.optString("doi").trim()
           val server = if (kind == RestCatalogKind.MEDRXIV) "medrxiv" else "biorxiv"
           val version = obj.optString("version", "1").ifBlank { "1" }
-          val pdfUrl = if (doi.isNotBlank()) "https://www.$server.org/content/${doi}v$version.full.pdf" else null
-          val downloads = if (pdfUrl != null) listOf(BookDownloadOption(BookFormat.PDF, pdfUrl, "application/pdf", "PDF")) else emptyList()
+          val articleUrl =
+            if (doi.isNotBlank()) "https://www.$server.org/content/${doi}v$version"
+            else null
           list +=
             BookItem(
               id = "${descriptor.id}_${doi.hashCode().toUInt()}",
@@ -833,18 +862,18 @@ class RestCatalogProvider(
               subjects = listOf(obj.optString("category").ifBlank { "Life Sciences" }),
               language = "en",
               publishedDate = obj.optString("date").take(10).takeIf { it.isNotBlank() },
-              downloadOptions = downloads,
-              previewUrl = if (doi.isNotBlank()) "https://doi.org/$doi" else null,
+              downloadOptions = emptyList(),
+              previewUrl = articleUrl ?: if (doi.isNotBlank()) "https://doi.org/$doi" else null,
               isFree = true,
-              accessLabel = "${descriptor.name} • Open PDF",
+              accessLabel = "${descriptor.name} • Browser Preview",
             )
         }
         list
-      }
+      }.also { if (it.isNotEmpty()) staticCatalogCache[descriptor.id] = it }
     return localFilter(all, cleanQ)
   }
 
-  private fun searchCrossrefBooks(cleanQ: String, query: SearchQuery): List<BookItem> {
+  private suspend fun searchCrossrefBooks(cleanQ: String, query: SearchQuery): List<BookItem> {
     val offset = ((query.page - 1).coerceAtLeast(0)) * 15
     val url =
       config.endpointUrl.toHttpUrl().newBuilder()
@@ -871,6 +900,7 @@ class RestCatalogProvider(
       }
       val isbnArr = obj.optJSONArray("ISBN")
       val isbn = isbnArr?.optString(0)?.filter { it.isDigit() }
+      val referencedBy = obj.optInt("is-referenced-by-count", 0).takeIf { it > 0 }
       out +=
         BookItem(
           id = "crossref_${doi.hashCode().toUInt()}",
@@ -887,14 +917,16 @@ class RestCatalogProvider(
           previewUrl = obj.optString("URL").takeIf { it.startsWith("http") } ?: if (doi.isNotBlank()) "https://doi.org/$doi" else null,
           isFree = true,
           accessLabel = "Crossref Books • DOI Record",
+          citationsOrReadsCount = referencedBy,
+          citationsSource = if (referencedBy != null) "Crossref Citations" else null,
         )
     }
     return out
   }
 
-  private fun searchPoetryDb(cleanQ: String): List<BookItem> {
+  private suspend fun searchPoetryDb(cleanQ: String): List<BookItem> {
     val all =
-      staticCatalogCache.getOrPut(descriptor.id) {
+      staticCatalogCache[descriptor.id] ?: run {
         val arr = JSONArray(httpGet(config.endpointUrl))
         val list = mutableListOf<BookItem>()
         for (i in 0 until arr.length().coerceAtMost(100)) {
@@ -917,13 +949,13 @@ class RestCatalogProvider(
             )
         }
         list
-      }
+      }.also { if (it.isNotEmpty()) staticCatalogCache[descriptor.id] = it }
     return localFilter(all, cleanQ)
   }
 
-  private fun searchAlQuran(cleanQ: String): List<BookItem> {
+  private suspend fun searchAlQuran(cleanQ: String): List<BookItem> {
     val all =
-      staticCatalogCache.getOrPut(descriptor.id) {
+      staticCatalogCache[descriptor.id] ?: run {
         val data = JSONObject(httpGet(config.endpointUrl)).optJSONArray("data") ?: JSONArray()
         val list = mutableListOf<BookItem>()
         for (i in 0 until data.length()) {
@@ -954,13 +986,13 @@ class RestCatalogProvider(
             )
         }
         list
-      }
+      }.also { if (it.isNotEmpty()) staticCatalogCache[descriptor.id] = it }
     return localFilter(all, cleanQ)
   }
 
-  private fun searchHadith(cleanQ: String): List<BookItem> {
+  private suspend fun searchHadith(cleanQ: String): List<BookItem> {
     val all =
-      staticCatalogCache.getOrPut(descriptor.id) {
+      staticCatalogCache[descriptor.id] ?: run {
         val root = JSONObject(httpGet(config.endpointUrl))
         val list = mutableListOf<BookItem>()
         val keys = root.keys()
@@ -994,7 +1026,7 @@ class RestCatalogProvider(
           }
         }
         list
-      }
+      }.also { if (it.isNotEmpty()) staticCatalogCache[descriptor.id] = it }
     return localFilter(all, cleanQ)
   }
 

@@ -83,7 +83,7 @@ class Discovery100SourcesAndCategoriesTest {
       .build()
 
   @Test
-  fun `VerifiedSourceRegistry provides exactly 104 unique verified sources across all 12 LibraryCategories`() {
+  fun `VerifiedSourceRegistry provides exactly 400 unique verified sources across all 12 LibraryCategories`() {
     val providers =
       VerifiedSourceRegistry.createAllProviders(
         client = client,
@@ -91,10 +91,10 @@ class Discovery100SourcesAndCategoriesTest {
         opdsPremiumProvider = OpdsPremiumProvider(client) { OpdsServerConfig() },
       )
 
-    assertEquals("Expected exactly 104 unique verified providers", 104, providers.size)
+    assertEquals("Expected exactly 400 unique verified providers", VerifiedSourceRegistry.TOTAL_SOURCE_COUNT, providers.size)
     val descriptors = providers.map { it.descriptor }
-    assertEquals("All provider IDs must be unique", 104, descriptors.map { it.id }.toSet().size)
-    assertEquals("All official URLs must be unique", 104, descriptors.map { it.officialUrl }.toSet().size)
+    assertEquals("All provider IDs must be unique", VerifiedSourceRegistry.TOTAL_SOURCE_COUNT, descriptors.map { it.id }.toSet().size)
+    assertEquals("All official URLs must be unique", VerifiedSourceRegistry.TOTAL_SOURCE_COUNT, descriptors.map { it.officialUrl.trimEnd('/').lowercase() }.toSet().size)
 
     descriptors.forEach { d ->
       assertTrue("Provider ${d.id} needs non-blank name", d.name.isNotBlank())
@@ -132,13 +132,21 @@ class Discovery100SourcesAndCategoriesTest {
     assertTrue("hadeethenc_api" in ids)
     assertTrue("turath_classical" in ids)
     assertTrue("quran_com_v4" in ids)
+    assertTrue("dumas_oai" in ids)
+    assertTrue("chlef_ds7" in ids)
+    assertTrue("zbmath_open" in ids)
+    assertTrue("psyarxiv_osf" in ids)
+    assertTrue("core_ac_uk" in ids)
+    assertTrue("huggingface_papers" in ids)
+    assertTrue("ietf_rfc" in ids)
+    assertTrue("quran_gading" in ids)
     assertFalse("Duplicate internet_archive_opds must remain removed", "internet_archive_opds" in ids)
 
     val byStatus = descriptors.groupingBy { it.functionalityStatus }.eachCount()
-    assertEquals(90, byStatus[com.example.core.model.SourceFunctionalityStatus.FULLY_FUNCTIONAL] ?: 0)
-    assertEquals(13, byStatus[com.example.core.model.SourceFunctionalityStatus.SEARCH_ONLY] ?: 0)
+    assertEquals(288, byStatus[com.example.core.model.SourceFunctionalityStatus.FULLY_FUNCTIONAL] ?: 0)
+    assertEquals(123, byStatus[com.example.core.model.SourceFunctionalityStatus.SEARCH_ONLY] ?: 0)
     assertEquals(1, byStatus[com.example.core.model.SourceFunctionalityStatus.RESTRICTED] ?: 0)
-    assertEquals(0, byStatus[com.example.core.model.SourceFunctionalityStatus.UNAVAILABLE] ?: 0)
+    assertEquals(2, byStatus[com.example.core.model.SourceFunctionalityStatus.UNAVAILABLE] ?: 0)
   }
 
   @Test
@@ -605,6 +613,8 @@ class Discovery100SourcesAndCategoriesTest {
     assertEquals(LibraryCategory.MATH_STATS, categoryToggles.first().first)
     assertFalse(categoryToggles.first().second)
 
+    composeRule.onNodeWithTag("manage_sources_lazy_list")
+      .performScrollToNode(hasTestTag("source_toggle_exo7_cours"))
     composeRule.onNodeWithTag("source_toggle_exo7_cours").performScrollTo().performClick()
     assertEquals(listOf("exo7_cours"), toggledIds)
 

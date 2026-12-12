@@ -4,6 +4,7 @@ import com.example.core.model.BookDownloadOption
 import com.example.core.network.NetworkErrorMapper
 import com.example.core.network.NetworkFailure
 import com.example.core.network.NetworkModule
+import com.example.core.network.executeCancellable
 import com.squareup.moshi.Types
 import java.net.URLEncoder
 import kotlinx.coroutines.Dispatchers
@@ -244,22 +245,22 @@ object ArchiveMetadataResolver {
       out.distinctBy { it.url }
     }
 
-  private fun executeMetadataGet(
+  private suspend fun executeMetadataGet(
     client: OkHttpClient,
     url: String,
   ): Map<String, Any?>? {
     val req = Request.Builder().url(url).get().build()
-    client.newCall(req).execute().use { res ->
-      if (res.code == 404) return null
+    return client.newCall(req).executeCancellable { res ->
+      if (res.code == 404) return@executeCancellable null
       if (!res.isSuccessful) {
         throw NetworkErrorMapper.fromHttpCode(res.code, "Internet Archive")
       }
       val bodyStr = res.body?.string().orEmpty()
-      return runCatching { responseAdapter.fromJson(bodyStr) }.getOrNull()
+      runCatching { responseAdapter.fromJson(bodyStr) }.getOrNull()
     }
   }
 
-  private fun fetchFullItemMetadata(
+  private suspend fun fetchFullItemMetadata(
     client: OkHttpClient,
     host: String,
     encodedId: String,

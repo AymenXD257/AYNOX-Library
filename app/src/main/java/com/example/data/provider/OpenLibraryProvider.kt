@@ -13,6 +13,7 @@ import com.example.core.model.SearchField
 import com.example.core.model.SearchQuery
 import com.example.core.model.SortOption
 import com.example.core.network.NetworkErrorMapper
+import com.example.core.network.executeCancellable
 import com.example.core.network.executeWithRetry
 import com.squareup.moshi.Json
 import com.squareup.moshi.JsonClass
@@ -43,6 +44,10 @@ data class OpenLibraryDoc(
   @Json(name = "first_publish_year") val firstPublishYear: Int? = null,
   @Json(name = "number_of_pages_median") val numberOfPagesMedian: Int? = null,
   @Json(name = "edition_count") val editionCount: Int? = null,
+  @Json(name = "ratings_average") val ratingsAverage: Double? = null,
+  @Json(name = "ratings_count") val ratingsCount: Int? = null,
+  @Json(name = "want_to_read_count") val wantToReadCount: Int? = null,
+  @Json(name = "readinglog_count") val readinglogCount: Int? = null,
   @Json(name = "cover_i") val coverId: Long? = null,
   val ia: List<String> = emptyList(),
   @Json(name = "ebook_access") val ebookAccess: String? = null,
@@ -93,18 +98,24 @@ class OpenLibraryProvider(
               SortOption.DATE_DESC -> builder.addQueryParameter("sort", "new")
               SortOption.DATE_ASC -> builder.addQueryParameter("sort", "old")
               SortOption.TITLE_ASC -> builder.addQueryParameter("sort", "title")
+              SortOption.HIGHEST_RATED -> builder.addQueryParameter("sort", "rating")
               SortOption.POPULARITY -> builder.addQueryParameter("sort", "editions")
-              SortOption.RELEVANCE, SortOption.AUTHOR_ASC -> Unit
+              SortOption.RELEVANCE,
+              SortOption.MOST_LIKED,
+              SortOption.MOST_VIEWED,
+              SortOption.MOST_DOWNLOADED,
+              SortOption.MOST_CITED,
+              SortOption.AUTHOR_ASC -> Unit
             }
             builder.addQueryParameter("page", query.page.coerceAtLeast(1).toString())
             builder.addQueryParameter("limit", "20")
             builder.addQueryParameter(
               "fields",
-              "key,title,subtitle,author_name,publisher,isbn,subject,language,first_publish_year,number_of_pages_median,edition_count,cover_i,ia,ebook_access,public_scan_b",
+              "key,title,subtitle,author_name,publisher,isbn,subject,language,first_publish_year,number_of_pages_median,edition_count,ratings_average,ratings_count,want_to_read_count,readinglog_count,cover_i,ia,ebook_access,public_scan_b",
             )
 
             val req = Request.Builder().url(builder.build()).get().build()
-            client.newCall(req).execute().use { res ->
+            client.newCall(req).executeCancellable { res ->
               if (!res.isSuccessful) {
                 throw NetworkErrorMapper.fromHttpCode(res.code, descriptor.name)
               }
@@ -199,7 +210,11 @@ class OpenLibraryProvider(
 
     val isbn13 = doc.isbn.firstOrNull { it.length == 13 }
     val isbn10 = doc.isbn.firstOrNull { it.length == 10 }
-    val coverUrl = doc.coverId?.let { "https://covers.openlibrary.org/b/id/$it-M.jpg" }
+    val rawCover =
+      doc.coverId?.let { "https://covers.openlibrary.org/b/id/$it-M.jpg?default=false" }
+        ?: iaId?.let { "${archiveBaseUrl.trimEnd('/')}/services/img/$it" }
+        ?: (isbn13 ?: isbn10)?.let { "https://covers.openlibrary.org/b/isbn/$it-M.jpg?default=false" }
+    val coverUrl = com.example.core.network.CoverUrlHelper.normalizeCoverUrl(rawCover)
     val previewUrl = if (doc.key.isNotBlank()) "https://openlibrary.org${doc.key}" else null
 
     val accessLabel =
@@ -231,7 +246,22 @@ class OpenLibraryProvider(
       isDrmProtected = doc.ebookAccess == "borrowable",
       accessLabel = accessLabel,
       license = if (isPublicDownloadable) "Public Domain / Open Scan" else "Open Library Lending",
-      downloadCount = doc.editionCount,
+      downloadCount = null,
+      likesCount = null,
+      likesSource = null,
+      viewsCount = null,
+      viewsSource = null,
+      averageRating = doc.ratingsAverage?.takeIf { it > 0.0 },
+      ratingsCount = doc.ratingsCount?.takeIf { it > 0 },
+      ratingsSource = if ((doc.ratingsAverage ?: 0.0) > 0.0 || (doc.ratingsCount ?: 0) > 0) "Open Library Ratings" else null,
+      citationsOrReadsCount = null,
+      citationsSource = null,
+      readingLogAddsCount = doc.readinglogCount?.takeIf { it > 0 },
+      readingLogSource = if ((doc.readinglogCount ?: 0) > 0) "Open Library Reading Log" else null,
+      wantToReadAddsCount = doc.wantToReadCount?.takeIf { it > 0 },
+      wantToReadSource = if ((doc.wantToReadCount ?: 0) > 0) "Open Library Want to Read" else null,
+      editionsCount = doc.editionCount?.takeIf { it > 0 },
+      editionsSource = if ((doc.editionCount ?: 0) > 0) "Open Library Editions" else null,
     )
   }
 

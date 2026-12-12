@@ -6,13 +6,19 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.AppContainer
+import com.example.core.filter.ContentFilterCandidate
+import com.example.core.filter.IslamicContentFilter
+import com.example.core.filter.IslamicFilterMode
+import com.example.core.filter.RestrictedContentCategory
 import com.example.core.i18n.AppLanguage
 import com.example.core.media.ProfilePhotoManager
+import com.example.core.model.BookItem
 import com.example.core.model.LibraryCategory
 import com.example.core.translation.LanguagePackState
 import com.example.data.local.AccentTheme
 import com.example.data.local.AppPreferences
 import com.example.data.local.AppearanceMode
+import com.example.data.local.DownloadedBookEntity
 import com.example.data.local.PageTurnStyle
 import com.example.data.local.ReaderFontChoice
 import com.example.data.local.ReaderSettings
@@ -25,11 +31,15 @@ import com.example.data.remote.AuthActionResult
 import com.example.data.remote.AuthUserInfo
 import com.example.data.repository.CloudSyncState
 import com.example.data.repository.StorageUsageInfo
+import com.example.data.repository.toBookItem
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
@@ -38,15 +48,50 @@ class SettingsViewModel(
 ) : ViewModel() {
 
   private val prefs = container.preferencesStore
-  private val collectionsRepo = container.collectionsRepository
-  private val readerRepo = container.readerRepository
-  private val searchRepo = container.searchRepository
-  private val translationManager = container.mlKitTranslationManager
+  private val collectionsRepo by lazy { container.collectionsRepository }
+  private val readerRepo by lazy { container.readerRepository }
+  private val searchRepo by lazy { container.searchRepository }
+  private val translationManager by lazy { container.mlKitTranslationManager }
 
   val appPreferences: StateFlow<AppPreferences> =
     prefs.appPreferences.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), AppPreferences())
 
-  val availableProviders = searchRepo.getProviders()
+  private val bookAdapter by lazy { container.moshi.adapter(BookItem::class.java) }
+
+  val filteredBookCandidates: StateFlow<List<ContentFilterCandidate>> by lazy {
+    combine(
+      prefs.appPreferences,
+      container.downloadRepository.downloadedBooks,
+      container.libraryDao.observeCachedBooks(),
+    ) { appPrefs, downloaded, cached ->
+      val config = appPrefs.toIslamicFilterConfig()
+      val dlMap = downloaded.associateBy { it.bookId }
+      val pool = LinkedHashMap<String, BookItem>(downloaded.size + cached.size + 16)
+      downloaded.forEach { d -> pool[d.bookId] = d.toBookItem() }
+      container.getAllRememberedBooks().forEach { b -> pool.putIfAbsent(b.id, b) }
+      cached.forEach { c ->
+        if (c.bookId !in pool) {
+          runCatching { bookAdapter.fromJson(c.bookJson) }.getOrNull()?.let { pool[it.id] = it }
+        }
+      }
+      pool.values.mapNotNull { book ->
+        val cls = IslamicContentFilter.classify(book, config)
+        if (cls.isFlaggedByConfig || cls.isOverridden) {
+          ContentFilterCandidate(
+            book = book,
+            classification = cls,
+            downloadedEntity = dlMap[book.id],
+          )
+        } else {
+          null
+        }
+      }
+    }
+      .flowOn(Dispatchers.Default)
+      .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+  }
+
+  val availableProviders by lazy { searchRepo.getProviders() }
 
   fun toggleProviderEnabled(providerId: String) {
     viewModelScope.launch {
@@ -83,13 +128,15 @@ class SettingsViewModel(
 
   val isOnline: StateFlow<Boolean> = container.connectivityObserver.isOnline
 
-  val translationPacks: StateFlow<List<LanguagePackState>> = translationManager.packStates
+  val translationPacks: StateFlow<List<LanguagePackState>> by lazy { translationManager.packStates }
 
-  val translationCacheBytes: StateFlow<Long> =
+  val translationCacheBytes: StateFlow<Long> by lazy {
     readerRepo.observeTranslationCacheBytes().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0L)
+  }
 
-  val translationCacheCount: StateFlow<Int> =
+  val translationCacheCount: StateFlow<Int> by lazy {
     readerRepo.observeTranslationCacheCount().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
+  }
 
   private val _authUser = MutableStateFlow<AuthUserInfo?>(null)
   val authUser: StateFlow<AuthUserInfo?> = _authUser.asStateFlow()
@@ -112,12 +159,15 @@ class SettingsViewModel(
   private val _liveThemePreview = MutableStateFlow<ThemePreviewState?>(null)
   val liveThemePreview: StateFlow<ThemePreviewState?> = _liveThemePreview.asStateFlow()
 
-  init {
+  private val cloudServicesObserved = java.util.concurrent.atomic.AtomicBoolean(false)
+
+  fun ensureCloudServicesObserved() {
+    if (!cloudServicesObserved.compareAndSet(false, true)) return
     observeCloudServices()
   }
 
   private fun observeCloudServices() {
-    viewModelScope.launch {
+    viewModelScope.launch(Dispatchers.IO) {
       runCatching {
         container.googleAuthManager.authUserFlow
           .catch { emit(null) }
@@ -127,20 +177,33 @@ class SettingsViewModel(
           }
       }
     }
-    viewModelScope.launch {
+    viewModelScope.launch(Dispatchers.IO) {
       runCatching {
         container.firestoreSyncRepository.syncState.collect { state ->
           _syncState.value = state
         }
       }
     }
-    viewModelScope.launch {
+    viewModelScope.launch(Dispatchers.IO) {
       runCatching { container.firestoreSyncRepository.refreshStatusBadge(isOnline.value) }
     }
   }
 
+  init {
+    viewModelScope.launch(Dispatchers.IO) {
+      combine(
+        container.downloadRepository.downloadedFormats,
+        container.downloadRepository.downloadedBooks,
+      ) { _, _ -> Unit }
+        .catch { }
+        .collect {
+          _storageUsage.value = collectionsRepo.computeStorageUsage()
+        }
+    }
+  }
+
   fun refreshStorageUsage() {
-    viewModelScope.launch {
+    viewModelScope.launch(Dispatchers.IO) {
       _storageUsage.value = collectionsRepo.computeStorageUsage()
     }
   }
@@ -180,6 +243,7 @@ class SettingsViewModel(
   }
 
   fun signInWithGoogle(activity: Activity) {
+    ensureCloudServicesObserved()
     viewModelScope.launch {
       when (val result = runCatching { container.googleAuthManager.signInWithGoogle(activity) }
         .getOrElse { AuthActionResult.Error(it.localizedMessage ?: "Sign-In failed") }) {
@@ -198,6 +262,7 @@ class SettingsViewModel(
   }
 
   fun signOut() {
+    ensureCloudServicesObserved()
     viewModelScope.launch {
       runCatching { container.googleAuthManager.signOut() }
       _authUser.value = null
@@ -207,6 +272,7 @@ class SettingsViewModel(
   }
 
   fun syncNow() {
+    ensureCloudServicesObserved()
     viewModelScope.launch {
       val result =
         runCatching { container.firestoreSyncRepository.syncAll(isOnline = isOnline.value) }
@@ -220,6 +286,7 @@ class SettingsViewModel(
   }
 
   fun setCloudSyncEnabled(enabled: Boolean) {
+    ensureCloudServicesObserved()
     viewModelScope.launch {
       prefs.updateAppPreferences { it.copy(cloudSyncEnabled = enabled) }
       runCatching { container.firestoreSyncRepository.refreshStatusBadge(isOnline.value) }
@@ -481,6 +548,53 @@ class SettingsViewModel(
           onSuccess = { count -> "Exported $count bookmarks & highlights." },
           onFailure = { err -> "Export failed: ${err.localizedMessage ?: "I/O error"}" },
         )
+    }
+  }
+
+  fun setIslamicFilterMode(mode: IslamicFilterMode) {
+    viewModelScope.launch { prefs.setIslamicFilterMode(mode) }
+  }
+
+  fun toggleRestrictedCategory(
+    category: RestrictedContentCategory,
+    enabled: Boolean,
+  ) {
+    viewModelScope.launch { prefs.setRestrictedCategoryEnabled(category, enabled) }
+  }
+
+  fun addCustomRestrictedTopic(topic: String) {
+    viewModelScope.launch { prefs.addCustomRestrictedTopic(topic) }
+  }
+
+  fun removeCustomRestrictedTopic(topic: String) {
+    viewModelScope.launch { prefs.removeCustomRestrictedTopic(topic) }
+  }
+
+  fun setBookFilterOverride(
+    bookId: String,
+    allowed: Boolean,
+  ) {
+    viewModelScope.launch { prefs.setBookFilterOverride(bookId, allowed) }
+  }
+
+  fun clearBookFilterOverrides() {
+    viewModelScope.launch { prefs.clearBookFilterOverrides() }
+  }
+
+  fun restoreDefaultIslamicFilter(restoredMessage: String? = null) {
+    viewModelScope.launch {
+      prefs.restoreDefaultIslamicFilter()
+      if (!restoredMessage.isNullOrBlank()) {
+        _statusMessage.value = restoredMessage
+      }
+    }
+  }
+
+  fun deleteDownloadedBookSafe(entity: DownloadedBookEntity) {
+    viewModelScope.launch {
+      container.downloadRepository.deleteDownloadedBook(entity)
+      refreshStorageUsage()
+      _statusMessage.value = "Removed '${entity.title}' from offline storage."
     }
   }
 

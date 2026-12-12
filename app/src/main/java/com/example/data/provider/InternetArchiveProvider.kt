@@ -12,7 +12,9 @@ import com.example.core.model.ProviderTier
 import com.example.core.model.SearchField
 import com.example.core.model.SearchQuery
 import com.example.core.model.SortOption
+import com.example.core.network.CoverUrlHelper
 import com.example.core.network.NetworkErrorMapper
+import com.example.core.network.executeCancellable
 import com.example.core.network.executeWithRetry
 import com.squareup.moshi.Json
 import com.squareup.moshi.JsonClass
@@ -48,6 +50,8 @@ data class ArchiveDoc(
   val description: Any? = null,
   val isbn: Any? = null,
   val downloads: Int? = null,
+  @Json(name = "num_reviews") val numReviews: Int? = null,
+  @Json(name = "avg_rating") val avgRating: Double? = null,
   val format: List<String> = emptyList(),
 )
 
@@ -107,11 +111,19 @@ class InternetArchiveProvider(
                 .addQueryParameter("fl[]", "description")
                 .addQueryParameter("fl[]", "isbn")
                 .addQueryParameter("fl[]", "downloads")
+                .addQueryParameter("fl[]", "num_reviews")
+                .addQueryParameter("fl[]", "avg_rating")
                 .addQueryParameter("fl[]", "format")
 
             val sortField =
               when (query.sortOption) {
-                SortOption.RELEVANCE, SortOption.POPULARITY -> "downloads desc"
+                SortOption.RELEVANCE,
+                SortOption.MOST_DOWNLOADED,
+                SortOption.MOST_VIEWED,
+                SortOption.MOST_LIKED,
+                SortOption.MOST_CITED,
+                SortOption.POPULARITY, -> "downloads desc"
+                SortOption.HIGHEST_RATED -> "avg_rating desc"
                 SortOption.TITLE_ASC -> "titleSorter asc"
                 SortOption.AUTHOR_ASC -> "creatorSorter asc"
                 SortOption.DATE_DESC -> "publicdate desc"
@@ -120,7 +132,7 @@ class InternetArchiveProvider(
             builder.addQueryParameter("sort[]", sortField)
 
             val req = Request.Builder().url(builder.build()).get().build()
-            client.newCall(req).execute().use { res ->
+            client.newCall(req).executeCancellable { res ->
               if (!res.isSuccessful) {
                 throw NetworkErrorMapper.fromHttpCode(res.code, descriptor.name)
               }
@@ -269,14 +281,18 @@ class InternetArchiveProvider(
       subjects = asStringList(doc.subject).take(6),
       language = normalizeLang(langs.firstOrNull()),
       publishedDate = doc.date?.take(10),
-      coverUrl = "$baseHostUrl/services/img/$id",
+      coverUrl = CoverUrlHelper.normalizeCoverUrl("$host/services/img/$encodedId"),
       downloadOptions = downloads,
       previewUrl = "$baseHostUrl/details/$id",
       isFree = true,
       isDrmProtected = false,
       accessLabel = "Open Archive • Free",
       license = "Internet Archive Open Text",
-      downloadCount = doc.downloads,
+      downloadCount = doc.downloads?.takeIf { it > 0 },
+      downloadsSource = if ((doc.downloads ?: 0) > 0) "Internet Archive" else null,
+      averageRating = doc.avgRating?.takeIf { it > 0.0 },
+      ratingsCount = doc.numReviews?.takeIf { it > 0 },
+      ratingsSource = if ((doc.avgRating ?: 0.0) > 0.0 || (doc.numReviews ?: 0) > 0) "Internet Archive" else null,
     )
   }
 

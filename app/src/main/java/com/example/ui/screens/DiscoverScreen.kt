@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -29,6 +30,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.CompareArrows
+import androidx.compose.material.icons.automirrored.filled.Sort
 import androidx.compose.material.icons.automirrored.filled.TrendingUp
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Bolt
@@ -67,12 +69,17 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.Stable
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -90,16 +97,22 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.core.i18n.LocalAynoxStrings
+import com.example.core.model.BookIdentityHelper
 import com.example.core.model.BookItem
 import com.example.core.model.LibraryCategory
+import com.example.core.model.SortOption
 import com.example.core.recommendation.HomeCategoryClassifier
 import com.example.core.recommendation.IslamicSubcategory
+import com.example.data.provider.VerifiedSourceRegistry
 import com.example.ui.components.BookCatalogCard
 import com.example.ui.components.CategoryDetailHeader
 import com.example.ui.components.FeaturedLibrariesStrip
+import com.example.ui.components.FilteredBooksReviewDialog
+import com.example.ui.components.HiddenBooksNoticeBanner
 import com.example.ui.components.LibraryCategoryGridCard
 import com.example.ui.components.ManageSourcesDialog
 import com.example.ui.components.ProviderStatusStrip
+import com.example.ui.components.RestrictedContentBadge
 import com.example.ui.viewmodel.DiscoverViewModel
 import com.example.ui.viewmodel.ExploreMode
 import com.example.ui.viewmodel.PremiumViewModel
@@ -129,6 +142,7 @@ fun DiscoverScreen(
   val favoriteIds by viewModel.favoriteIds.collectAsStateWithLifecycle()
   val queueIds by viewModel.queueIds.collectAsStateWithLifecycle()
   val compareBooks by viewModel.compareBooks.collectAsStateWithLifecycle()
+  val categoryBookCountsState = viewModel.categoryBookCounts.collectAsStateWithLifecycle()
   val opdsConfig by premiumViewModel.opdsConfig.collectAsStateWithLifecycle()
   val premState by premiumViewModel.uiState.collectAsStateWithLifecycle()
   LaunchedEffect(uiState.exploreMode) {
@@ -137,18 +151,46 @@ fun DiscoverScreen(
     }
   }
   var showManageSources by remember { mutableStateOf(false) }
+  var showReviewFilteredDialog by remember { mutableStateOf(false) }
 
   val keyboard = LocalSoftwareKeyboardController.current
   val listState = rememberLazyListState()
-  val activeFilterCount = uiState.toFilterDraft().activeCount()
-  val compareIds = compareBooks.map { it.id }.toSet()
-  val enabledSourceCount = viewModel.availableProviders.count { it.id !in disabledProviderIds }
+  val activeFilterCount =
+    remember(
+      uiState.searchField,
+      uiState.languageFilter,
+      uiState.formatFilter,
+      uiState.availabilityFilter,
+      uiState.yearFilter,
+      uiState.selectedProviderIds,
+      uiState.priceFilter,
+      uiState.sortOption,
+      uiState.categoryFilter,
+      uiState.authorFilter,
+    ) {
+      uiState.toFilterDraft().activeCount()
+    }
+  val compareIds = remember(compareBooks) { compareBooks.mapTo(HashSet(compareBooks.size)) { it.id } }
+  val totalSourceCount = VerifiedSourceRegistry.TOTAL_SOURCE_COUNT
+  val enabledSourceCount =
+    remember(disabledProviderIds) {
+      (totalSourceCount - disabledProviderIds.size).coerceAtLeast(0)
+    }
+  val categoryRows = remember { LibraryCategory.entries.chunked(2) }
   val lang = strings.inferredLanguage()
   val selectedCategory = uiState.selectedLibraryCategory
+  val providersByCategory by viewModel.providersByCategoryState.collectAsStateWithLifecycle()
+  val categorySourceCounts =
+    remember(providersByCategory, disabledProviderIds) {
+      LibraryCategory.entries.associateWith { cat ->
+        val list = providersByCategory[cat].orEmpty()
+        list.size to list.count { it.id !in disabledProviderIds }
+      }
+    }
   val categoryProviders =
-    remember(selectedCategory, viewModel.availableProviders) {
+    remember(selectedCategory, providersByCategory) {
       if (selectedCategory == null) emptyList()
-      else viewModel.availableProviders.filter { selectedCategory in it.categories }
+      else providersByCategory[selectedCategory].orEmpty()
     }
   val applySubcatFilter =
     selectedCategory == LibraryCategory.ISLAMIC_HERITAGE &&
@@ -161,16 +203,30 @@ fun DiscoverScreen(
     else emptyList()
   val exactList =
     remember(rawExactList, applySubcatFilter, uiState.selectedIslamicSubcategory) {
-      if (!applySubcatFilter) rawExactList
-      else {
-        val filtered = rawExactList.filter { uiState.selectedIslamicSubcategory in HomeCategoryClassifier.classifyIslamicSubcategories(it) }
-        filtered.ifEmpty { rawExactList }
-      }
+      val filtered =
+        if (!applySubcatFilter) rawExactList
+        else {
+          val matches = rawExactList.filter { uiState.selectedIslamicSubcategory in HomeCategoryClassifier.classifyIslamicSubcategories(it) }
+          matches.ifEmpty { rawExactList }
+        }
+      filtered.distinctBy { it.id }
     }
   val broaderList =
-    remember(rawBroaderList, applySubcatFilter, uiState.selectedIslamicSubcategory) {
-      if (!applySubcatFilter) rawBroaderList
-      else rawBroaderList.filter { uiState.selectedIslamicSubcategory in HomeCategoryClassifier.classifyIslamicSubcategories(it) }
+    remember(rawBroaderList, exactList, applySubcatFilter, uiState.selectedIslamicSubcategory) {
+      if (rawBroaderList.isEmpty()) {
+        emptyList()
+      } else {
+        val filtered =
+          if (!applySubcatFilter) rawBroaderList
+          else rawBroaderList.filter { uiState.selectedIslamicSubcategory in HomeCategoryClassifier.classifyIslamicSubcategories(it) }
+        val exactIds = exactList.mapTo(HashSet(exactList.size)) { it.id }
+        val seen = HashSet<String>(filtered.size)
+        filtered.filter { b -> b.id !in exactIds && seen.add(b.id) }
+      }
+    }
+  val safeNotices =
+    remember(premiumViewModel.ecosystemNotices) {
+      premiumViewModel.ecosystemNotices.distinctBy { it.id }
     }
 
   BackHandler(enabled = selectedCategory != null) {
@@ -187,19 +243,32 @@ fun DiscoverScreen(
     onOpenReader(targetId)
   }
 
-  val reachedBottom by remember {
-    derivedStateOf {
-      val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-      val total = listState.layoutInfo.totalItemsCount
+  val currentHasMore by rememberUpdatedState(uiState.hasMore)
+  val currentIsBusy by rememberUpdatedState(uiState.isLoading || uiState.isLoadingMore)
+  LaunchedEffect(listState) {
+    snapshotFlow {
+      val info = listState.layoutInfo
+      val lastVisible = info.visibleItemsInfo.lastOrNull()?.index ?: 0
+      val total = info.totalItemsCount
       total > 3 && lastVisible >= total - 3
     }
+      .distinctUntilChanged()
+      .collect { atBottom ->
+        if (atBottom && currentHasMore && !currentIsBusy) {
+          viewModel.loadNextPage()
+        }
+      }
   }
 
-  LaunchedEffect(reachedBottom, uiState.hasMore, uiState.isLoading, uiState.isLoadingMore) {
-    if (reachedBottom && uiState.hasMore && !uiState.isLoading && !uiState.isLoadingMore) {
-      viewModel.loadNextPage()
+  val cardActions =
+    remember(viewModel, onBookSelected, onOpenReader, onOpenExternalUrl) {
+      DiscoverCardActions(
+        viewModel = viewModel,
+        onBookSelected = onBookSelected,
+        onOpenReader = onOpenReader,
+        onOpenExternalUrl = onOpenExternalUrl,
+      )
     }
-  }
 
   Box(modifier = modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
     Column(modifier = Modifier.fillMaxSize().widthIn(max = 860.dp)) {
@@ -339,9 +408,45 @@ fun DiscoverScreen(
         AssistChip(
           onClick = { showManageSources = true },
           leadingIcon = { Icon(Icons.Filled.Tune, contentDescription = null, modifier = Modifier.size(16.dp)) },
-          label = { Text("${strings.manageSources} ($enabledSourceCount/${viewModel.availableProviders.size})", maxLines = 1) },
+          label = { Text("${strings.manageSources} ($enabledSourceCount/$totalSourceCount)", maxLines = 1) },
           modifier = Modifier.testTag("discover_manage_sources_btn"),
         )
+      }
+
+      if ((uiState.hasSearchedOnce || uiState.books.isNotEmpty()) && !uiState.isPreSearchMode) {
+        Row(
+          modifier =
+            Modifier
+              .fillMaxWidth()
+              .horizontalScroll(rememberScrollState())
+              .padding(horizontal = 16.dp, vertical = 2.dp)
+              .testTag("discover_sort_bar"),
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          Icon(
+            imageVector = Icons.AutoMirrored.Filled.Sort,
+            contentDescription = strings.sortingTitle,
+            tint = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.size(18.dp),
+          )
+          val hasCitationMetrics =
+            remember(uiState.books, uiState.sortOption) {
+              uiState.sortOption == SortOption.MOST_CITED ||
+                uiState.books.any { (it.citationsOrReadsCount ?: 0) > 0 }
+            }
+          val sortBarOptions =
+            if (hasCitationMetrics) SortOption.searchPrimarySorts + SortOption.MOST_CITED
+            else SortOption.searchPrimarySorts
+          sortBarOptions.forEach { option ->
+            FilterChip(
+              selected = uiState.sortOption == option,
+              onClick = { viewModel.updateSortOption(option) },
+              label = { Text(strings.sortOptionLabel(option), maxLines = 1) },
+              modifier = Modifier.testTag("sort_chip_${option.name.lowercase()}"),
+            )
+          }
+        }
       }
 
       if (compareBooks.isNotEmpty()) {
@@ -364,12 +469,12 @@ fun DiscoverScreen(
 
       LazyColumn(
         state = listState,
-        modifier = Modifier.fillMaxSize().testTag("discover_lazy_list"),
+        modifier = Modifier.fillMaxSize().imePadding().testTag("discover_lazy_list"),
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
       ) {
         if (selectedCategory != null) {
-          item(key = "category_detail_header") {
+          item(key = "category_detail_header", contentType = "category_detail_header") {
             CategoryDetailHeader(
               category = selectedCategory,
               categoryProviders = categoryProviders,
@@ -383,6 +488,7 @@ fun DiscoverScreen(
               onSelectSingleProvider = viewModel::toggleProviderFilter,
               selectedIslamicSubcategory = uiState.selectedIslamicSubcategory,
               onSelectIslamicSubcategory = viewModel::selectIslamicSubcategory,
+              localBookCount = categoryBookCountsState.value[selectedCategory] ?: 0,
             )
           }
         }
@@ -390,7 +496,7 @@ fun DiscoverScreen(
         // Predictive Pre-Search UX Panel
         if (uiState.isPreSearchMode) {
           val sug = uiState.liveSuggestions
-          item {
+          item(key = "pre_search_panel", contentType = "pre_search_panel") {
             Surface(
               shape = RoundedCornerShape(18.dp),
               color = MaterialTheme.colorScheme.surfaceVariant,
@@ -444,6 +550,9 @@ fun DiscoverScreen(
                     ) {
                       Icon(Icons.Filled.Bolt, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(16.dp))
                       Column(modifier = Modifier.weight(1f)) {
+                        if (cached.id in uiState.markedRestrictedBookIds) {
+                          RestrictedContentBadge(bookId = cached.id)
+                        }
                         Text(cached.title, style = MaterialTheme.typography.bodyMedium, maxLines = 1)
                         Text("${cached.primaryAuthor} • ${cached.providerName}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                       }
@@ -493,7 +602,7 @@ fun DiscoverScreen(
           }
         } else if (uiState.liveSuggestions.matchingTitles.isNotEmpty() || uiState.liveSuggestions.similarQueries.isNotEmpty()) {
           // Compact horizontal suggestion chips when actively searching/typing
-          item {
+          item(key = "live_suggestions_row", contentType = "live_suggestions_row") {
             Row(
               modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
               horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -516,7 +625,7 @@ fun DiscoverScreen(
 
         // Distinct Premium Banner & OPDS Config
         if (uiState.exploreMode == ExploreMode.PREMIUM) {
-          item {
+          item(key = "premium_banner", contentType = "premium_banner") {
             Box(
               modifier = Modifier.fillMaxWidth().height(126.dp).clip(RoundedCornerShape(22.dp)),
             ) {
@@ -549,7 +658,7 @@ fun DiscoverScreen(
             }
           }
 
-          item {
+          item(key = "premium_servers", contentType = "premium_servers") {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
               Text("Integrated Premium Servers", style = MaterialTheme.typography.titleMedium)
               premiumViewModel.premiumProviders.forEach { provider ->
@@ -592,7 +701,7 @@ fun DiscoverScreen(
         }
 
         if (!isOnline) {
-          item {
+          item(key = "offline_banner", contentType = "offline_banner") {
             Surface(
               color = MaterialTheme.colorScheme.tertiaryContainer,
               shape = RoundedCornerShape(14.dp),
@@ -611,7 +720,7 @@ fun DiscoverScreen(
         }
 
         if (uiState.providerStatuses.isNotEmpty()) {
-          item {
+          item(key = "provider_status_strip", contentType = "provider_status_strip") {
             ProviderStatusStrip(
               statuses = uiState.providerStatuses,
               onRetryAll = viewModel::retrySearch,
@@ -620,7 +729,7 @@ fun DiscoverScreen(
         }
 
         if (uiState.isLoading || uiState.isStreamingPartial) {
-          item {
+          item(key = "search_progress_bar", contentType = "search_progress_bar") {
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
               Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -649,7 +758,7 @@ fun DiscoverScreen(
 
         // Timed Latency & Stale-While-Revalidate status line
         if (uiState.books.isNotEmpty() || uiState.elapsedMs > 0L) {
-          item {
+          item(key = "search_latency_status", contentType = "search_latency_status") {
             Row(
               modifier = Modifier.fillMaxWidth(),
               horizontalArrangement = Arrangement.SpaceBetween,
@@ -677,6 +786,15 @@ fun DiscoverScreen(
           }
         }
 
+        if (uiState.hiddenFilteredCount > 0) {
+          item(key = "discover_hidden_books_banner", contentType = "hidden_books_banner") {
+            HiddenBooksNoticeBanner(
+              hiddenCount = uiState.hiddenFilteredCount,
+              onReviewClick = { showReviewFilteredDialog = true },
+            )
+          }
+        }
+
         // Smart Spelling Correction & Original-Query Bypass Banner
         if (uiState.hasSearchedOnce && !uiState.isPreSearchMode) {
           val showAutoAppliedBanner =
@@ -688,7 +806,7 @@ fun DiscoverScreen(
               !uiState.spellingSuggestion.isNullOrBlank() &&
               !uiState.spellingSuggestion.equals(uiState.originalQuery, ignoreCase = true)
           if (showAutoAppliedBanner || showDidYouMeanBanner) {
-            item(key = "spelling_correction_banner") {
+            item(key = "spelling_correction_banner", contentType = "spelling_correction_banner") {
               Surface(
                 shape = RoundedCornerShape(14.dp),
                 color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
@@ -737,10 +855,10 @@ fun DiscoverScreen(
 
         // Skeleton Cards when loading first partial wave
         if (uiState.isLoading && uiState.books.isEmpty()) {
-          items(3) {
+          items(3, contentType = { "skeleton_card" }) {
             Surface(
               shape = RoundedCornerShape(18.dp),
-              color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+              color = MaterialTheme.colorScheme.surfaceContainerHigh,
               modifier = Modifier.fillMaxWidth().height(130.dp),
             ) {}
           }
@@ -748,7 +866,7 @@ fun DiscoverScreen(
 
         if (!uiState.hasSearchedOnce && !uiState.isLoading && !uiState.isStreamingPartial && uiState.books.isEmpty()) {
           if (selectedCategory == null) {
-            item(key = "discover_ready_card") {
+            item(key = "discover_ready_card", contentType = "discover_ready_card") {
               Surface(
                 shape = RoundedCornerShape(18.dp),
                 color = MaterialTheme.colorScheme.surfaceVariant,
@@ -784,13 +902,13 @@ fun DiscoverScreen(
               }
             }
 
-            item(key = "featured_libraries_strip") {
+            item(key = "featured_libraries_strip", contentType = "featured_libraries_strip") {
               FeaturedLibrariesStrip(
                 onOpenCategoryAndSearch = { cat, q -> viewModel.openCategoryWithQuery(cat, q) },
               )
             }
 
-            item(key = "explore_categories_header") {
+            item(key = "explore_categories_header", contentType = "explore_categories_header") {
               Row(
                 modifier = Modifier.fillMaxWidth().testTag("explore_categories_section"),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -802,37 +920,24 @@ fun DiscoverScreen(
                   fontWeight = FontWeight.Bold,
                 )
                 Text(
-                  text = "${LibraryCategory.entries.size} • ${viewModel.availableProviders.size}",
+                  text = "${LibraryCategory.entries.size} • $totalSourceCount",
                   style = MaterialTheme.typography.labelMedium,
                   color = MaterialTheme.colorScheme.primary,
                 )
               }
             }
 
-            items(LibraryCategory.entries.chunked(2), key = { row -> row.joinToString("_") { it.id } }) { pair ->
-              Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-              ) {
-                pair.forEach { cat ->
-                  val inCategory = viewModel.availableProviders.filter { cat in it.categories }
-                  val enabledInCat = inCategory.count { it.id !in disabledProviderIds }
-                  LibraryCategoryGridCard(
-                    category = cat,
-                    sourceCount = inCategory.size,
-                    enabledCount = enabledInCat,
-                    onClick = { viewModel.openLibraryCategory(cat) },
-                    modifier = Modifier.weight(1f),
-                  )
-                }
-                if (pair.size == 1) {
-                  Spacer(modifier = Modifier.weight(1f))
-                }
-              }
+            items(categoryRows, key = { row -> row.joinToString("_") { it.id } }, contentType = { "category_grid_row" }) { pair ->
+              DiscoverCategoryGridRow(
+                pair = pair,
+                categorySourceCounts = categorySourceCounts,
+                categoryBookCountsState = categoryBookCountsState,
+                onOpenCategory = viewModel::openLibraryCategory,
+              )
             }
           }
         } else if (!uiState.isLoading && !uiState.isStreamingPartial && uiState.books.isEmpty()) {
-          item(key = "no_matches_empty_card") {
+          item(key = "no_matches_empty_card", contentType = "no_matches_empty_card") {
             Surface(
               shape = RoundedCornerShape(18.dp),
               color = MaterialTheme.colorScheme.surfaceVariant,
@@ -873,7 +978,7 @@ fun DiscoverScreen(
           }
         } else {
           if (uiState.noExactMatchesFound && !uiState.isLoading && !uiState.isStreamingPartial && uiState.broaderResults.isNotEmpty()) {
-            item(key = "no_exact_matches_banner") {
+            item(key = "no_exact_matches_banner", contentType = "no_exact_matches_banner") {
               Surface(
                 shape = RoundedCornerShape(14.dp),
                 color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.65f),
@@ -900,7 +1005,7 @@ fun DiscoverScreen(
           }
 
           if (exactList.isNotEmpty() && broaderList.isNotEmpty()) {
-            item(key = "exact_matches_header") {
+            item(key = "exact_matches_header", contentType = "section_header") {
               Text(
                 text = strings.exactMatchesHeaderFormat.format(exactList.size),
                 style = MaterialTheme.typography.titleSmall,
@@ -911,10 +1016,10 @@ fun DiscoverScreen(
             }
           }
 
-          items(exactList, key = { "exact_${it.id}" }) { book ->
+          items(exactList, key = { "exact_${it.id}" }, contentType = { "book_catalog_card" }) { book ->
             val dlEntity = downloadedBooksById[book.id]
             val hasProgress = dlEntity != null && (dlEntity.progressPercent > 0f || dlEntity.lastReadAt > 0L)
-            BookCatalogCard(
+            DiscoverBookCardRow(
               book = book,
               isDownloaded = book.id in downloadedIds,
               hasReadingProgress = hasProgress,
@@ -922,24 +1027,13 @@ fun DiscoverScreen(
               isInQueue = book.id in queueIds,
               isCompared = book.id in compareIds,
               downloadTask = downloadTasks[book.id],
-              onOpenDetails = {
-                viewModel.rememberBook(book)
-                onBookSelected(book)
-              },
-              onToggleFavorite = { viewModel.toggleFavorite(book) },
-              onToggleQueue = { viewModel.toggleReadingQueue(book) },
-              onToggleCompare = { viewModel.toggleCompareBook(book) },
-              onDownload = { opt -> viewModel.startDownload(book, opt) },
-              onDownloadAndRead = { opt -> viewModel.downloadAndRead(book, opt) },
-              onCancelDownload = { viewModel.cancelDownload(book.id) },
-              onRetryDownload = { viewModel.retryDownload(book.id) },
-              onOpenOfflineReader = { onOpenReader(book.id) },
-              onOpenExternalStore = onOpenExternalUrl,
+              isRestrictedMarked = book.id in uiState.markedRestrictedBookIds,
+              actions = cardActions,
             )
           }
 
           if (broaderList.isNotEmpty()) {
-            item(key = "broader_results_header") {
+            item(key = "broader_results_header", contentType = "section_header") {
               Text(
                 text = strings.broaderRelatedHeaderFormat.format(broaderList.size),
                 style = MaterialTheme.typography.titleSmall,
@@ -949,10 +1043,10 @@ fun DiscoverScreen(
               )
             }
 
-            items(broaderList, key = { "broader_${it.id}" }) { book ->
+            items(broaderList, key = { "broader_${it.id}" }, contentType = { "book_catalog_card" }) { book ->
               val dlEntity = downloadedBooksById[book.id]
               val hasProgress = dlEntity != null && (dlEntity.progressPercent > 0f || dlEntity.lastReadAt > 0L)
-              BookCatalogCard(
+              DiscoverBookCardRow(
                 book = book,
                 isDownloaded = book.id in downloadedIds,
                 hasReadingProgress = hasProgress,
@@ -960,32 +1054,21 @@ fun DiscoverScreen(
                 isInQueue = book.id in queueIds,
                 isCompared = book.id in compareIds,
                 downloadTask = downloadTasks[book.id],
-                onOpenDetails = {
-                  viewModel.rememberBook(book)
-                  onBookSelected(book)
-                },
-                onToggleFavorite = { viewModel.toggleFavorite(book) },
-                onToggleQueue = { viewModel.toggleReadingQueue(book) },
-                onToggleCompare = { viewModel.toggleCompareBook(book) },
-                onDownload = { opt -> viewModel.startDownload(book, opt) },
-                onDownloadAndRead = { opt -> viewModel.downloadAndRead(book, opt) },
-                onCancelDownload = { viewModel.cancelDownload(book.id) },
-                onRetryDownload = { viewModel.retryDownload(book.id) },
-                onOpenOfflineReader = { onOpenReader(book.id) },
-                onOpenExternalStore = onOpenExternalUrl,
+                isRestrictedMarked = book.id in uiState.markedRestrictedBookIds,
+                actions = cardActions,
               )
             }
           }
         }
 
         if (uiState.isLoadingMore) {
-          item {
+          item(key = "loading_more_spinner", contentType = "loading_more_spinner") {
             Box(modifier = Modifier.fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) {
               CircularProgressIndicator(modifier = Modifier.size(28.dp))
             }
           }
         } else if (uiState.hasMore && uiState.books.isNotEmpty()) {
-          item {
+          item(key = "load_more_button", contentType = "load_more_button") {
             OutlinedButton(
               onClick = viewModel::loadNextPage,
               modifier = Modifier.fillMaxWidth().minimumInteractiveComponentSize(),
@@ -996,7 +1079,7 @@ fun DiscoverScreen(
         }
 
         if (uiState.exploreMode == ExploreMode.PREMIUM) {
-          item {
+          item(key = "premium_notices_header", contentType = "section_header") {
             Spacer(Modifier.height(8.dp))
             Text("External Platforms & API Transparency", style = MaterialTheme.typography.titleMedium)
             Text(
@@ -1005,7 +1088,7 @@ fun DiscoverScreen(
               color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
           }
-          items(premiumViewModel.ecosystemNotices, key = { it.id }) { notice ->
+          items(safeNotices, key = { it.id }, contentType = { "ecosystem_notice_card" }) { notice ->
             Card(
               shape = RoundedCornerShape(14.dp),
               colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
@@ -1049,6 +1132,21 @@ fun DiscoverScreen(
     )
   }
 
+  if (showReviewFilteredDialog) {
+    FilteredBooksReviewDialog(
+      candidates = uiState.hiddenFilteredBooks,
+      onToggleOverride = viewModel::setBookFilterOverride,
+      onOpenBookDetails = { book ->
+        showReviewFilteredDialog = false
+        viewModel.rememberBook(book)
+        onBookSelected(book)
+      },
+      onDeleteDownloadedBook = viewModel::deleteDownloadedBookSafe,
+      onClearOverrides = viewModel::clearBookFilterOverrides,
+      onDismiss = { showReviewFilteredDialog = false },
+    )
+  }
+
   if (showManageSources) {
     ManageSourcesDialog(
       providers = viewModel.availableProviders,
@@ -1061,4 +1159,97 @@ fun DiscoverScreen(
       onApplyPreset = viewModel::applySourcePreset,
     )
   }
+}
+
+@Stable
+private class DiscoverCardActions(
+  private val viewModel: DiscoverViewModel,
+  private val onBookSelected: (BookItem) -> Unit,
+  private val onOpenReader: (String) -> Unit,
+  val onOpenExternalUrl: (String) -> Unit,
+) {
+  fun openDetails(book: BookItem) {
+    viewModel.rememberBook(book)
+    onBookSelected(book)
+  }
+
+  fun toggleFavorite(book: BookItem) = viewModel.toggleFavorite(book)
+
+  fun toggleQueue(book: BookItem) = viewModel.toggleReadingQueue(book)
+
+  fun toggleCompare(book: BookItem) = viewModel.toggleCompareBook(book)
+
+  fun download(book: BookItem, opt: com.example.core.model.BookDownloadOption) =
+    viewModel.startDownload(book, opt)
+
+  fun downloadAndRead(book: BookItem, opt: com.example.core.model.BookDownloadOption) =
+    viewModel.downloadAndRead(book, opt)
+
+  fun cancelDownload(bookId: String) = viewModel.cancelDownload(bookId)
+
+  fun retryDownload(bookId: String) = viewModel.retryDownload(bookId)
+
+  fun openOfflineReader(bookId: String) = onOpenReader(bookId)
+}
+
+@Composable
+private fun DiscoverCategoryGridRow(
+  pair: List<LibraryCategory>,
+  categorySourceCounts: Map<LibraryCategory, Pair<Int, Int>>,
+  categoryBookCountsState: State<Map<LibraryCategory, Int>>,
+  onOpenCategory: (LibraryCategory) -> Unit,
+) {
+  Row(
+    modifier = Modifier.fillMaxWidth(),
+    horizontalArrangement = Arrangement.spacedBy(10.dp),
+  ) {
+    pair.forEach { cat ->
+      val (totalInCat, enabledInCat) = categorySourceCounts[cat] ?: (0 to 0)
+      LibraryCategoryGridCard(
+        category = cat,
+        sourceCount = totalInCat,
+        enabledCount = enabledInCat,
+        onClick = { onOpenCategory(cat) },
+        modifier = Modifier.weight(1f),
+        localBookCount = categoryBookCountsState.value[cat] ?: 0,
+      )
+    }
+    if (pair.size == 1) {
+      Spacer(modifier = Modifier.weight(1f))
+    }
+  }
+}
+
+@Composable
+private fun DiscoverBookCardRow(
+  book: BookItem,
+  isDownloaded: Boolean,
+  hasReadingProgress: Boolean,
+  isFavorite: Boolean,
+  isInQueue: Boolean,
+  isCompared: Boolean,
+  downloadTask: com.example.data.repository.DownloadTaskInfo?,
+  isRestrictedMarked: Boolean,
+  actions: DiscoverCardActions,
+) {
+  BookCatalogCard(
+    book = book,
+    isDownloaded = isDownloaded,
+    hasReadingProgress = hasReadingProgress,
+    isFavorite = isFavorite,
+    isInQueue = isInQueue,
+    isCompared = isCompared,
+    downloadTask = downloadTask,
+    isRestrictedMarked = isRestrictedMarked,
+    onOpenDetails = { actions.openDetails(book) },
+    onToggleFavorite = { actions.toggleFavorite(book) },
+    onToggleQueue = { actions.toggleQueue(book) },
+    onToggleCompare = { actions.toggleCompare(book) },
+    onDownload = { opt -> actions.download(book, opt) },
+    onDownloadAndRead = { opt -> actions.downloadAndRead(book, opt) },
+    onCancelDownload = { actions.cancelDownload(book.id) },
+    onRetryDownload = { actions.retryDownload(book.id) },
+    onOpenOfflineReader = { actions.openOfflineReader(book.id) },
+    onOpenExternalStore = actions.onOpenExternalUrl,
+  )
 }

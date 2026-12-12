@@ -9,7 +9,9 @@ import com.example.core.model.ProviderStatus
 import com.example.core.model.ProviderStatusState
 import com.example.core.model.ProviderTier
 import com.example.core.model.SearchQuery
+import com.example.core.network.CoverUrlHelper
 import com.example.core.network.NetworkErrorMapper
+import com.example.core.network.executeCancellable
 import com.example.core.network.executeWithRetry
 import com.squareup.moshi.JsonClass
 import com.squareup.moshi.Moshi
@@ -39,6 +41,10 @@ data class AppleBookEntry(
   val genres: List<String> = emptyList(),
   val releaseDate: String? = null,
   val description: String? = null,
+  val averageUserRating: Double? = null,
+  val userRatingCount: Int? = null,
+  val averageUserRatingForCurrentVersion: Double? = null,
+  val userRatingCountForCurrentVersion: Int? = null,
 )
 
 class AppleBooksProvider(
@@ -84,7 +90,7 @@ class AppleBooksProvider(
                 .addQueryParameter("limit", "20")
 
             val req = Request.Builder().url(builder.build()).get().build()
-            client.newCall(req).execute().use { res ->
+            client.newCall(req).executeCancellable { res ->
               if (!res.isSuccessful) {
                 throw NetworkErrorMapper.fromHttpCode(res.code, descriptor.name)
               }
@@ -153,15 +159,25 @@ class AppleBooksProvider(
   private fun mapEntry(entry: AppleBookEntry, langHint: LanguageFilter): BookItem {
     val isFree = (entry.price ?: 0.0) <= 0.0 || entry.formattedPrice.equals("Free", ignoreCase = true)
     val cover =
-      (entry.artworkUrl100 ?: entry.artworkUrl60)
-        ?.replace("100x100bb", "300x300bb")
-        ?.replace("http://", "https://")
+      CoverUrlHelper.selectBestCoverUrl(
+        candidates =
+          listOfNotNull(entry.artworkUrl100, entry.artworkUrl60).map { raw ->
+            raw
+              .replace("100x100bb", "300x300bb", ignoreCase = true)
+              .replace("60x60bb", "300x300bb", ignoreCase = true)
+          },
+      )
     val detectedLang =
       when {
         BookItem.containsArabicScript(entry.trackName) -> "ar"
         langHint != LanguageFilter.ALL -> langHint.code
         else -> "en"
       }
+
+    val avgRating =
+      (entry.averageUserRating ?: entry.averageUserRatingForCurrentVersion)?.takeIf { it > 0.0 }
+    val ratingCnt =
+      (entry.userRatingCount ?: entry.userRatingCountForCurrentVersion)?.takeIf { it > 0 }
 
     return BookItem(
       id = "apple_${entry.trackId}",
@@ -185,6 +201,9 @@ class AppleBooksProvider(
       accessLabel =
         if (isFree) "Apple Books Store • Free"
         else "Apple Books • ${entry.formattedPrice ?: "Commercial"}",
+      averageRating = avgRating,
+      ratingsCount = ratingCnt,
+      ratingsSource = if (avgRating != null || ratingCnt != null) "Apple Books" else null,
     )
   }
 

@@ -5,25 +5,38 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.AppContainer
+import com.example.core.filter.ContentFilterCandidate
+import com.example.core.filter.IslamicContentFilter
+import com.example.core.filter.IslamicContentFilterConfig
+import com.example.core.model.BookDownloadOption
 import com.example.core.model.BookItem
 import com.example.core.search.DuplicateAndComparisonHelper
 import com.example.core.search.DuplicateGroup
 import com.example.data.local.CollectionBookEntity
 import com.example.data.local.CollectionEntity
 import com.example.data.local.DownloadedBookEntity
+import com.example.data.local.DownloadedBookFormatEntity
 import com.example.data.local.FavoriteBookEntity
 import com.example.data.local.ReadingQueueEntity
 import com.example.data.local.ReadingStatus
 import com.example.data.local.ReaderSettings
+import com.example.data.repository.DeleteFormatResult
+import com.example.data.repository.DownloadRepository
 import com.example.data.repository.DownloadTaskInfo
 import com.example.data.repository.toBookItem
+import java.io.File
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.mapLatest
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
@@ -46,6 +59,15 @@ enum class LibrarySortOption {
   PROGRESS,
 }
 
+data class LibraryFilterOutcome(
+  val isReady: Boolean = false,
+  val reviewCandidates: List<ContentFilterCandidate> = emptyList(),
+  val hiddenCount: Int = 0,
+  val markedRestrictedIds: Set<String> = emptySet(),
+  val visibleFavoriteIds: Set<String> = emptySet(),
+  val visibleQueueIds: Set<String> = emptySet(),
+)
+
 class LibraryViewModel(
   private val container: AppContainer,
 ) : ViewModel() {
@@ -55,19 +77,68 @@ class LibraryViewModel(
   private val readerRepo = container.readerRepository
   private val stateFlowScope = CoroutineScope(viewModelScope.coroutineContext + Dispatchers.Default)
 
+  val filterConfig: StateFlow<IslamicContentFilterConfig> =
+    container.preferencesStore.appPreferences
+      .map { it.toIslamicFilterConfig() }
+      .distinctUntilChanged()
+      .stateIn(stateFlowScope, SharingStarted.WhileSubscribed(5000), IslamicContentFilterConfig.DEFAULT)
+
   val downloadedBooks: StateFlow<List<DownloadedBookEntity>> =
     downloadRepo.downloadedBooks.stateIn(stateFlowScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-  val readingNowBooks: StateFlow<List<DownloadedBookEntity>> =
-    downloadRepo.downloadedBooks
-      .map { list ->
+  val downloadedFormats: StateFlow<List<DownloadedBookFormatEntity>> =
+    downloadRepo.downloadedFormats.stateIn(stateFlowScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+  val downloadedFormatsByBook: StateFlow<Map<String, List<DownloadedBookFormatEntity>>> =
+    downloadedFormats
+      .map { list -> list.groupBy { it.bookId } }
+      .stateIn(stateFlowScope, SharingStarted.WhileSubscribed(5000), emptyMap())
+
+  val openReaderKeys: StateFlow<Set<String>> = downloadRepo.openReaderKeys
+
+  @OptIn(ExperimentalCoroutinesApi::class)
+  val missingFormatKeys: StateFlow<Set<String>> =
+    downloadedFormats
+      .mapLatest { list ->
         list
-          .filter { book ->
-            !book.hideFromReadingNow &&
-              (book.lastReadAt > 0L || book.progressPercent > 0f || book.statusEnum == ReadingStatus.READING_NOW)
+          .filter { fmt ->
+            val file = File(fmt.localFilePath)
+            !file.exists() || file.length() <= 0L
           }
-          .sortedByDescending { maxOf(it.lastReadAt, it.downloadedAt) }
+          .map { DownloadRepository.formatTaskKey(it.bookId, it.format) }
+          .toSet()
       }
+      .flowOn(Dispatchers.IO)
+      .stateIn(stateFlowScope, SharingStarted.WhileSubscribed(5000), emptySet())
+
+  private val bookAdapter by lazy { container.moshi.adapter(BookItem::class.java) }
+
+  val cachedBooksById: StateFlow<Map<String, BookItem>> =
+    container.libraryDao.observeCachedBooks()
+      .map { entries ->
+        buildMap {
+          entries.forEach { entry ->
+            runCatching { bookAdapter.fromJson(entry.bookJson) }.getOrNull()?.let { item ->
+              put(entry.bookId, item)
+            }
+          }
+        }
+      }
+      .flowOn(Dispatchers.Default)
+      .stateIn(stateFlowScope, SharingStarted.WhileSubscribed(5000), emptyMap())
+
+  suspend fun getCachedBook(bookId: String): BookItem? = container.getBookOrCached(bookId)
+
+  val readingNowBooks: StateFlow<List<DownloadedBookEntity>> =
+    combine(downloadRepo.downloadedBooks, filterConfig) { list, cfg ->
+      list
+        .filter { book ->
+          !book.hideFromReadingNow &&
+            (book.lastReadAt > 0L || book.progressPercent > 0f || book.statusEnum == ReadingStatus.READING_NOW) &&
+            !IslamicContentFilter.classifyDownloaded(book, cfg).shouldHideInDiscovery(cfg)
+        }
+        .sortedByDescending { maxOf(it.lastReadAt, it.downloadedAt) }
+    }
       .stateIn(stateFlowScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
   val favorites: StateFlow<List<FavoriteBookEntity>> =
@@ -82,12 +153,68 @@ class LibraryViewModel(
   val readingQueue: StateFlow<List<ReadingQueueEntity>> =
     collectionsRepo.readingQueue.stateIn(stateFlowScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+  val libraryFilterOutcome: StateFlow<LibraryFilterOutcome> =
+    combine(downloadRepo.downloadedBooks, collectionsRepo.favorites, collectionsRepo.readingQueue, filterConfig) { dls, favs, queue, cfg ->
+      val dlById = dls.associateBy { it.bookId }
+      val reviewMap = LinkedHashMap<String, ContentFilterCandidate>()
+      val markedIds = LinkedHashSet<String>()
+      val visibleFavIds = HashSet<String>(favs.size * 2)
+      val visibleQueueIds = HashSet<String>(queue.size * 2)
+
+      for (dl in dls) {
+        val cls = IslamicContentFilter.classifyDownloaded(dl, cfg)
+        if (cls.shouldShowMarkedBadge(cfg)) markedIds.add(dl.bookId)
+        if (cls.isFlaggedByConfig || cls.isOverridden) {
+          reviewMap.putIfAbsent(dl.bookId, ContentFilterCandidate(dl.toBookItem(), cls, dl))
+        }
+      }
+      for (fav in favs) {
+        if (fav.bookId in dlById) continue
+        val item = collectionsRepo.decodeFavoriteBook(fav)
+        val cls = IslamicContentFilter.classify(item, cfg)
+        if (cls.shouldShowMarkedBadge(cfg)) markedIds.add(fav.bookId)
+        if (cls.isFlaggedByConfig || cls.isOverridden) {
+          reviewMap.putIfAbsent(fav.bookId, ContentFilterCandidate(item, cls, null))
+        }
+        if (!cls.shouldHideInDiscovery(cfg)) {
+          visibleFavIds.add(fav.bookId)
+        }
+      }
+      for (qItem in queue) {
+        val dl = dlById[qItem.bookId]
+        val item = collectionsRepo.decodeQueueBook(qItem)
+        val cls = IslamicContentFilter.classify(item, cfg)
+        if (cls.shouldShowMarkedBadge(cfg)) markedIds.add(qItem.bookId)
+        if (cls.isFlaggedByConfig || cls.isOverridden) {
+          reviewMap.putIfAbsent(qItem.bookId, ContentFilterCandidate(item, cls, dl))
+        }
+        if (!cls.shouldHideInDiscovery(cfg)) {
+          visibleQueueIds.add(qItem.bookId)
+        }
+      }
+
+      val reviewList = reviewMap.values.toList()
+      val hiddenCount = reviewList.count { it.classification.shouldHideInDiscovery(cfg) }
+      LibraryFilterOutcome(
+        isReady = true,
+        reviewCandidates = reviewList,
+        hiddenCount = hiddenCount,
+        markedRestrictedIds = markedIds,
+        visibleFavoriteIds = visibleFavIds,
+        visibleQueueIds = visibleQueueIds,
+      )
+    }
+      .flowOn(Dispatchers.Default)
+      .stateIn(stateFlowScope, SharingStarted.WhileSubscribed(5000), LibraryFilterOutcome())
+
   val duplicateGroups: StateFlow<List<DuplicateGroup>> =
     downloadRepo.downloadedBooks
       .map { DuplicateAndComparisonHelper.findLibraryDuplicates(it) }
       .stateIn(stateFlowScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
   val downloadTasks: StateFlow<Map<String, DownloadTaskInfo>> = downloadRepo.tasks
+
+  val formatDownloadTasks: StateFlow<Map<String, DownloadTaskInfo>> = downloadRepo.formatTasks
 
   val readerSettings: StateFlow<ReaderSettings> =
     container.preferencesStore.readerSettings.stateIn(stateFlowScope, SharingStarted.WhileSubscribed(5000), ReaderSettings())
@@ -173,13 +300,56 @@ class LibraryViewModel(
 
   fun pauseDownload(bookId: String) = downloadRepo.pauseDownload(bookId)
 
+  fun pauseFormatDownload(bookId: String, format: String) =
+    downloadRepo.pauseDownloadFormat(bookId, format)
+
   fun resumeDownload(bookId: String) = downloadRepo.resumeDownload(bookId)
+
+  fun resumeFormatDownload(bookId: String, format: String) =
+    downloadRepo.resumeDownloadFormat(bookId, format)
 
   fun cancelDownload(bookId: String) = downloadRepo.cancelDownload(bookId)
 
+  fun cancelFormatDownload(bookId: String, format: String) =
+    downloadRepo.cancelDownloadFormat(bookId, format)
+
   fun retryDownload(bookId: String) = downloadRepo.retryDownload(bookId)
 
+  fun retryFormatDownload(bookId: String, format: String) =
+    downloadRepo.retryDownloadFormat(bookId, format)
+
   fun dismissTask(bookId: String) = downloadRepo.dismissTask(bookId)
+
+  fun dismissFormatTask(bookId: String, format: String) =
+    downloadRepo.dismissFormatTask(bookId, format)
+
+  fun downloadBookFormat(book: BookItem, option: BookDownloadOption) {
+    container.rememberBook(book)
+    downloadRepo.startDownload(book, option)
+  }
+
+  fun deleteDownloadedFormat(
+    bookId: String,
+    format: String,
+    deletedMessage: ((remainingCount: Int) -> String)? = null,
+    blockedMessage: String? = null,
+  ) {
+    viewModelScope.launch {
+      when (val result = downloadRepo.deleteDownloadedFormat(bookId, format)) {
+        is DeleteFormatResult.Deleted -> {
+          _message.value =
+            deletedMessage?.invoke(result.remainingFormatsCount)
+              ?: "Removed ${result.format} download."
+        }
+        is DeleteFormatResult.BlockedInReader -> {
+          _message.value =
+            blockedMessage
+              ?: "Close ${result.format} in the reader before removing its download."
+        }
+        DeleteFormatResult.NotFound -> Unit
+      }
+    }
+  }
 
   fun toggleFavoriteDownloaded(entity: DownloadedBookEntity) {
     viewModelScope.launch { collectionsRepo.toggleDownloadedFavorite(entity) }
@@ -414,10 +584,26 @@ class LibraryViewModel(
     }
   }
 
+  fun setBookFilterOverride(
+    bookId: String,
+    allowed: Boolean,
+  ) {
+    viewModelScope.launch { container.preferencesStore.setBookFilterOverride(bookId, allowed) }
+  }
+
+  fun clearBookFilterOverrides() {
+    viewModelScope.launch { container.preferencesStore.clearBookFilterOverrides() }
+  }
+
   fun deleteBook(book: DownloadedBookEntity) {
     viewModelScope.launch {
-      downloadRepo.deleteDownloadedBook(book)
-      _message.value = "Removed '${book.title}' from offline storage."
+      val deleted = downloadRepo.deleteDownloadedBook(book)
+      _message.value =
+        if (deleted) {
+          "Removed '${book.title}' from offline storage."
+        } else {
+          "Close '${book.title}' in the reader before deleting it."
+        }
     }
   }
 

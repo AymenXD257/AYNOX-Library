@@ -342,7 +342,8 @@ fun PageCurlReaderBox(
                     return@awaitEachGesture
                   }
                 }
-              } else if (decidedHorizontal) {
+              }
+              if (decidedHorizontal) {
                 change.consume()
                 val dtMs = (change.uptimeMillis - lastEventTimeMs).coerceAtLeast(1L)
                 if (abs(delta.x) > 0.2f) {

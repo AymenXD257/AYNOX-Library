@@ -10,11 +10,14 @@ import com.example.core.model.ProviderStatus
 import com.example.core.model.ProviderStatusState
 import com.example.core.model.ProviderTier
 import com.example.core.model.SearchQuery
+import com.example.core.network.CoverUrlHelper
 import com.example.core.network.NetworkErrorMapper
+import com.example.core.network.executeCancellable
 import com.example.core.network.executeWithRetry
 import java.io.ByteArrayInputStream
 import java.util.concurrent.ConcurrentHashMap
 import javax.xml.parsers.DocumentBuilderFactory
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -173,33 +176,31 @@ class AcademicRestProvider(
           .header("Accept", "application/pdf, application/epub+zip, */*;q=0.5")
           .get()
           .build()
-      client.newCall(req).execute().use { res ->
+      client.newCall(req).executeCancellable { res ->
         if (!res.isSuccessful) {
           throw IllegalStateException("${descriptor.name} returned HTTP ${res.code}. Open the official source page instead.")
         }
         val contentType = res.header("Content-Type")?.lowercase().orEmpty()
-        val peek = res.body?.byteStream()?.use { inp ->
-          val buf = ByteArray(1024)
-          val n = inp.read(buf)
-          if (n > 0) String(buf, 0, n, Charsets.UTF_8).lowercase() else ""
-        }.orEmpty()
-        val isHtml =
-          contentType.contains("text/html") ||
-            contentType.contains("application/xhtml+xml") ||
-            peek.trimStart().startsWith("<!doctype") ||
-            peek.trimStart().startsWith("<html")
-        if (isHtml) {
-          throw IllegalStateException(
-            "${descriptor.name} returned a web landing or embargo page instead of a direct PDF.",
-          )
-        }
+        val disposition = res.header("Content-Disposition")?.lowercase().orEmpty()
+        val rawBytes =
+          res.body?.byteStream()?.use { inp ->
+            val buf = ByteArray(1024)
+            var total = 0
+            while (total < buf.size) {
+              val n = inp.read(buf, total, buf.size - total)
+              if (n <= 0) break
+              total += n
+            }
+            buf.copyOf(total)
+          } ?: ByteArray(0)
+        validateResolvedMagicBytes(descriptor.name, option, contentType, disposition, rawBytes)
         val finalUrl = res.request.url.toString()
         if (finalUrl.startsWith("http")) option.copy(url = finalUrl) else option
       }
     }
   }
 
-  private fun httpGet(url: String): String {
+  private suspend fun httpGet(url: String): String {
     val req =
       Request.Builder()
         .url(url)
@@ -207,13 +208,13 @@ class AcademicRestProvider(
         .header("User-Agent", "AYNOX-Library/1.0 (Android)")
         .get()
         .build()
-    client.newCall(req).execute().use { res ->
+    return client.newCall(req).executeCancellable { res ->
       if (!res.isSuccessful) throw NetworkErrorMapper.fromHttpCode(res.code, descriptor.name)
-      return res.body?.string().orEmpty()
+      res.body?.string().orEmpty()
     }
   }
 
-  private fun searchLocBooks(cleanQ: String, query: SearchQuery): List<BookItem> {
+  private suspend fun searchLocBooks(cleanQ: String, query: SearchQuery): List<BookItem> {
     val url =
       config.endpointUrl.toHttpUrl().newBuilder()
         .addQueryParameter("q", cleanQ)
@@ -252,7 +253,7 @@ class AcademicRestProvider(
           subjects = subjects.ifEmpty { listOf("History", "Public Domain") }.take(5),
           language = optStringList(obj.optJSONArray("language")).firstOrNull()?.take(2)?.lowercase() ?: "en",
           publishedDate = obj.optString("date").take(10).takeIf { it.isNotBlank() },
-          coverUrl = imageUrls.firstOrNull { it.startsWith("http") },
+          coverUrl = CoverUrlHelper.selectBestCoverUrl(imageUrls),
           downloadOptions = downloads,
           previewUrl = preview,
           isFree = true,
@@ -262,7 +263,7 @@ class AcademicRestProvider(
     return out
   }
 
-  private fun searchChroniclingAmerica(cleanQ: String, query: SearchQuery): List<BookItem> {
+  private suspend fun searchChroniclingAmerica(cleanQ: String, query: SearchQuery): List<BookItem> {
     val url =
       config.endpointUrl.toHttpUrl().newBuilder()
         .addQueryParameter("terms", cleanQ)
@@ -302,7 +303,7 @@ class AcademicRestProvider(
     return out
   }
 
-  private fun searchThesesFr(cleanQ: String, query: SearchQuery): List<BookItem> {
+  private suspend fun searchThesesFr(cleanQ: String, query: SearchQuery): List<BookItem> {
     val url =
       config.endpointUrl.toHttpUrl().newBuilder()
         .addQueryParameter("q", cleanQ)
@@ -360,7 +361,7 @@ class AcademicRestProvider(
     return out
   }
 
-  private fun searchDblp(cleanQ: String): List<BookItem> {
+  private suspend fun searchDblp(cleanQ: String): List<BookItem> {
     val url =
       config.endpointUrl.toHttpUrl().newBuilder()
         .addQueryParameter("q", cleanQ)
@@ -416,14 +417,14 @@ class AcademicRestProvider(
     return out
   }
 
-  private fun searchSemanticScholar(cleanQ: String, query: SearchQuery): List<BookItem> {
+  private suspend fun searchSemanticScholar(cleanQ: String, query: SearchQuery): List<BookItem> {
     val offset = ((query.page - 1).coerceAtLeast(0)) * 15
     val url =
       config.endpointUrl.toHttpUrl().newBuilder()
         .addQueryParameter("query", cleanQ)
         .addQueryParameter("offset", offset.toString())
         .addQueryParameter("limit", "15")
-        .addQueryParameter("fields", "title,authors,year,abstract,openAccessPdf,url,venue")
+        .addQueryParameter("fields", "title,authors,year,abstract,openAccessPdf,url,venue,citationCount")
         .build()
     val data = JSONObject(httpGet(url.toString())).optJSONArray("data") ?: return emptyList()
     val out = mutableListOf<BookItem>()
@@ -443,6 +444,7 @@ class AcademicRestProvider(
       val downloads =
         if (pdfUrl != null) listOf(BookDownloadOption(BookFormat.PDF, pdfUrl, "application/pdf", "PDF"))
         else emptyList()
+      val citationCount = obj.optInt("citationCount", 0).takeIf { it > 0 }
       out +=
         BookItem(
           id = "s2_${paperId.hashCode().toUInt()}",
@@ -460,12 +462,14 @@ class AcademicRestProvider(
           previewUrl = obj.optString("url").takeIf { it.startsWith("http") },
           isFree = true,
           accessLabel = if (downloads.isNotEmpty()) "Semantic Scholar • Open PDF" else "Semantic Scholar • Index",
+          citationsOrReadsCount = citationCount,
+          citationsSource = if (citationCount != null) "Semantic Scholar Citations" else null,
         )
     }
     return out
   }
 
-  private fun searchOpenAire(cleanQ: String, query: SearchQuery): List<BookItem> {
+  private suspend fun searchOpenAire(cleanQ: String, query: SearchQuery): List<BookItem> {
     val url =
       config.endpointUrl.toHttpUrl().newBuilder()
         .addQueryParameter("search", cleanQ)
@@ -515,7 +519,7 @@ class AcademicRestProvider(
     return out
   }
 
-  private fun searchDataCite(cleanQ: String, query: SearchQuery): List<BookItem> {
+  private suspend fun searchDataCite(cleanQ: String, query: SearchQuery): List<BookItem> {
     val url =
       config.endpointUrl.toHttpUrl().newBuilder()
         .addQueryParameter("query", cleanQ)
@@ -558,7 +562,7 @@ class AcademicRestProvider(
     return out
   }
 
-  private fun searchOsfPreprints(cleanQ: String, query: SearchQuery): List<BookItem> {
+  private suspend fun searchOsfPreprints(cleanQ: String, query: SearchQuery): List<BookItem> {
     val url =
       config.endpointUrl.toHttpUrl().newBuilder()
         .addQueryParameter("filter[title]", cleanQ)
@@ -602,7 +606,7 @@ class AcademicRestProvider(
     return out
   }
 
-  private fun searchFigshare(cleanQ: String, query: SearchQuery): List<BookItem> {
+  private suspend fun searchFigshare(cleanQ: String, query: SearchQuery): List<BookItem> {
     val url =
       config.endpointUrl.toHttpUrl().newBuilder()
         .addQueryParameter("search_for", cleanQ)
@@ -617,6 +621,18 @@ class AcademicRestProvider(
       if (title.isBlank()) continue
       val id = obj.optString("id").ifBlank { i.toString() }
       val html = obj.optString("url_public_html").takeIf { it.startsWith("http") }
+      val views =
+        if (obj.has("views") && !obj.isNull("views")) {
+          obj.optInt("views", 0).takeIf { it > 0 }
+        } else {
+          null
+        }
+      val dlCount =
+        if (obj.has("downloads") && !obj.isNull("downloads")) {
+          obj.optInt("downloads", 0).takeIf { it > 0 }
+        } else {
+          null
+        }
       out +=
         BookItem(
           id = "figshare_$id",
@@ -629,16 +645,20 @@ class AcademicRestProvider(
           subjects = listOf("Science", "Engineering"),
           language = "en",
           publishedDate = obj.optString("published_date").take(10).takeIf { it.isNotBlank() },
-          coverUrl = obj.optString("thumb").takeIf { it.startsWith("http") },
+          coverUrl = CoverUrlHelper.normalizeCoverUrl(obj.optString("thumb")),
           previewUrl = html,
           isFree = true,
           accessLabel = "Figshare • Open Science",
+          viewsCount = views,
+          viewsSource = if (views != null) "Figshare" else null,
+          downloadCount = dlCount,
+          downloadsSource = if (dlCount != null) "Figshare" else null,
         )
     }
     return out
   }
 
-  private fun searchLibriVox(cleanQ: String): List<BookItem> {
+  private suspend fun searchLibriVox(cleanQ: String): List<BookItem> {
     val url =
       config.endpointUrl.toHttpUrl().newBuilder()
         .addQueryParameter("title", "^$cleanQ")
@@ -688,14 +708,14 @@ class AcademicRestProvider(
     return out
   }
 
-  private fun searchSefaria(cleanQ: String): List<BookItem> {
+  private suspend fun searchSefaria(cleanQ: String): List<BookItem> {
     val cached =
-      sessionCache.getOrPut(descriptor.id) {
+      sessionCache[descriptor.id] ?: run {
         val arr = JSONArray(httpGet(config.endpointUrl))
         val list = mutableListOf<BookItem>()
         collectSefariaBooks(arr, "Humanities", list)
         list
-      }
+      }.also { if (it.isNotEmpty()) sessionCache[descriptor.id] = it }
     return localFilter(cached, cleanQ)
   }
 
@@ -728,12 +748,13 @@ class AcademicRestProvider(
     }
   }
 
-  private fun searchBcCampus(cleanQ: String, query: SearchQuery): List<BookItem> {
+  private suspend fun searchBcCampus(cleanQ: String, query: SearchQuery): List<BookItem> {
     val url =
       config.endpointUrl.toHttpUrl().newBuilder()
         .addQueryParameter("search", cleanQ)
         .addQueryParameter("per_page", "15")
         .addQueryParameter("page", query.page.coerceAtLeast(1).toString())
+        .addQueryParameter("_embed", "1")
         .build()
     val arr = JSONArray(httpGet(url.toString()))
     val out = mutableListOf<BookItem>()
@@ -744,6 +765,25 @@ class AcademicRestProvider(
       val id = obj.optString("id").ifBlank { i.toString() }
       val excerpt = obj.optJSONObject("excerpt")?.optString("rendered")?.replace(Regex("<[^>]+>"), " ")?.trim()
       val link = obj.optString("link").takeIf { it.startsWith("http") }
+      val embeddedAuthor =
+        obj.optJSONObject("_embedded")
+          ?.optJSONArray("author")
+          ?.optJSONObject(0)
+          ?.optString("name")
+          ?.trim()
+          ?.takeIf { it.isNotBlank() }
+      val coverUrl =
+        CoverUrlHelper.selectBestCoverUrl(
+          candidates =
+            listOf(
+              obj.optJSONObject("_embedded")
+                ?.optJSONArray("wp:featuredmedia")
+                ?.optJSONObject(0)
+                ?.optString("source_url"),
+              obj.optString("jetpack_featured_media_url"),
+            ),
+          baseUrl = config.endpointUrl,
+        )
       out +=
         BookItem(
           id = "bccampus_$id",
@@ -751,12 +791,13 @@ class AcademicRestProvider(
           providerName = descriptor.name,
           tier = ProviderTier.FREE,
           title = title,
-          authors = listOf("BCcampus OpenEd"),
+          authors = listOf(embeddedAuthor ?: "BCcampus OpenEd"),
           publisher = "BCcampus Open Education",
           description = excerpt?.takeIf { it.isNotBlank() },
           subjects = listOf("Open Textbooks", "Higher Education"),
           language = "en",
           publishedDate = obj.optString("date").take(10).takeIf { it.isNotBlank() },
+          coverUrl = coverUrl,
           previewUrl = link,
           isFree = true,
           license = "CC BY 4.0",
@@ -766,7 +807,7 @@ class AcademicRestProvider(
     return out
   }
 
-  private fun searchIslamHouse(cleanQ: String, query: SearchQuery): List<BookItem> {
+  private suspend fun searchIslamHouse(cleanQ: String, query: SearchQuery): List<BookItem> {
     val langSegment =
       when (query.language) {
         LanguageFilter.FRENCH -> "fr"
@@ -777,7 +818,7 @@ class AcademicRestProvider(
       }
     val url = config.endpointUrl.replace("{lang}", langSegment)
     val items =
-      sessionCache.getOrPut("${descriptor.id}_$langSegment") {
+      sessionCache["${descriptor.id}_$langSegment"] ?: run {
         val data = JSONObject(httpGet(url)).optJSONArray("data") ?: JSONArray()
         val list = mutableListOf<BookItem>()
         for (i in 0 until data.length()) {
@@ -793,6 +834,11 @@ class AcademicRestProvider(
             }
           }
           val downloads = mutableListOf<BookDownloadOption>()
+          val imageCandidates = mutableListOf<String?>()
+          imageCandidates += obj.optJSONObject("image")?.optString("url")
+          imageCandidates += obj.optString("image").takeIf { it.isNotBlank() && !it.trimStart().startsWith("{") }
+          imageCandidates += obj.optString("cover").takeIf { it.isNotBlank() }
+          imageCandidates += obj.optString("thumbnail").takeIf { it.isNotBlank() }
           val attachments = obj.optJSONArray("attachments")
           if (attachments != null) {
             for (a in 0 until attachments.length()) {
@@ -803,9 +849,16 @@ class AcademicRestProvider(
                 downloads += BookDownloadOption(BookFormat.PDF, attUrl, "application/pdf", "PDF")
               } else if (attUrl.startsWith("http") && ext.contains("epub")) {
                 downloads += BookDownloadOption(BookFormat.EPUB, attUrl, "application/epub+zip", "EPUB")
+              } else if (attUrl.isNotBlank() && (ext == "jpg" || ext == "jpeg" || ext == "png" || ext == "webp" || ext == "image")) {
+                imageCandidates += attUrl
               }
             }
           }
+          val coverUrl =
+            CoverUrlHelper.selectBestCoverUrl(
+              candidates = imageCandidates,
+              baseUrl = "https://islamhouse.com",
+            )
           list +=
             BookItem(
               id = "islamhouse_${langSegment}_$id",
@@ -818,6 +871,7 @@ class AcademicRestProvider(
               description = obj.optString("description").trim().takeIf { it.isNotBlank() },
               subjects = listOf("Islamic Heritage", "Books"),
               language = langSegment,
+              coverUrl = coverUrl,
               downloadOptions = downloads.distinctBy { it.url },
               previewUrl = obj.optString("full_url").takeIf { it.startsWith("http") },
               isFree = true,
@@ -825,13 +879,13 @@ class AcademicRestProvider(
             )
         }
         list
-      }
+      }.also { if (it.isNotEmpty()) sessionCache["${descriptor.id}_$langSegment"] = it }
     return localFilter(items, cleanQ)
   }
 
-  private fun searchTanzil(cleanQ: String): List<BookItem> {
+  private suspend fun searchTanzil(cleanQ: String): List<BookItem> {
     val all =
-      sessionCache.getOrPut(descriptor.id) {
+      sessionCache[descriptor.id] ?: run {
         val xml = httpGet(config.endpointUrl)
         val factory =
           DocumentBuilderFactory.newInstance().apply {
@@ -868,11 +922,11 @@ class AcademicRestProvider(
             )
         }
         list
-      }
+      }.also { if (it.isNotEmpty()) sessionCache[descriptor.id] = it }
     return localFilter(all, cleanQ)
   }
 
-  private fun searchHathiTrust(cleanQ: String): List<BookItem> {
+  private suspend fun searchHathiTrust(cleanQ: String): List<BookItem> {
     val digitsOnly = cleanQ.filter { it.isDigit() || it == 'X' || it == 'x' }
     if (digitsOnly.length !in 10..13) {
       return emptyList()
@@ -913,7 +967,7 @@ class AcademicRestProvider(
     return out
   }
 
-  private fun searchQuranEnc(cleanQ: String, query: SearchQuery): List<BookItem> {
+  private suspend fun searchQuranEnc(cleanQ: String, query: SearchQuery): List<BookItem> {
     val base = config.endpointUrl.trimEnd('/')
     val langSegment =
       when (query.language) {
@@ -926,7 +980,7 @@ class AcademicRestProvider(
       }
     val cacheKey = "${descriptor.id}_${langSegment.ifBlank { "all" }}"
     val items =
-      sessionCache.getOrPut(cacheKey) {
+      sessionCache[cacheKey] ?: run {
         val listUrl =
           if (langSegment.isNotBlank()) "$base/translations/list/$langSegment"
           else "$base/translations/list/"
@@ -947,14 +1001,23 @@ class AcademicRestProvider(
           if (title.isBlank()) continue
           val langIso = obj.optString("language_iso_code").trim().lowercase().ifBlank { langSegment.ifBlank { "en" } }
           val desc = obj.optString("description").trim().takeIf { it.isNotBlank() }
-          val fileUrl = obj.optString("file").trim().takeIf { it.startsWith("http") }
+          val epubUrl = obj.optString("epub_url").trim().takeIf { it.startsWith("http") }
+          val pdfUrl = obj.optString("pdf_url").trim().takeIf { it.startsWith("http") }
+          val pdfPureUrl = obj.optString("pdf_pure_url").trim().takeIf { it.startsWith("http") }
+          val legacyFileUrl = obj.optString("file").trim().takeIf { it.startsWith("http") }
           val downloads =
-            when {
-              fileUrl != null && fileUrl.endsWith(".pdf", ignoreCase = true) ->
-                listOf(BookDownloadOption(BookFormat.PDF, fileUrl, "application/pdf", "PDF"))
-              fileUrl != null && fileUrl.endsWith(".txt", ignoreCase = true) ->
-                listOf(BookDownloadOption(BookFormat.TXT, fileUrl, "text/plain", "TXT"))
-              else -> emptyList()
+            buildList {
+              if (epubUrl != null) {
+                add(BookDownloadOption(BookFormat.EPUB, epubUrl, "application/epub+zip", "EPUB"))
+              }
+              val primaryPdf = pdfUrl ?: pdfPureUrl ?: legacyFileUrl?.takeIf { it.endsWith(".pdf", ignoreCase = true) }
+              if (primaryPdf != null) {
+                add(BookDownloadOption(BookFormat.PDF, primaryPdf, "application/pdf", "PDF"))
+              } else if (legacyFileUrl != null && legacyFileUrl.endsWith(".epub", ignoreCase = true) && epubUrl == null) {
+                add(BookDownloadOption(BookFormat.EPUB, legacyFileUrl, "application/epub+zip", "EPUB"))
+              } else if (legacyFileUrl != null && legacyFileUrl.endsWith(".txt", ignoreCase = true)) {
+                add(BookDownloadOption(BookFormat.TXT, legacyFileUrl, "text/plain", "TXT"))
+              }
             }
           list +=
             BookItem(
@@ -975,11 +1038,11 @@ class AcademicRestProvider(
             )
         }
         list
-      }
+      }.also { if (it.isNotEmpty()) sessionCache[cacheKey] = it }
     return localFilter(items, cleanQ)
   }
 
-  private fun searchHadeethEnc(cleanQ: String, query: SearchQuery): List<BookItem> {
+  private suspend fun searchHadeethEnc(cleanQ: String, query: SearchQuery): List<BookItem> {
     val base = config.endpointUrl.trimEnd('/')
     val langSegment =
       when (query.language) {
@@ -1001,8 +1064,15 @@ class AcademicRestProvider(
             .addQueryParameter("language", langSegment)
             .addQueryParameter("per_page", "20")
             .build()
-        runCatching { httpGet(searchUrl.toString()) }.getOrNull()
-          ?.takeIf { it.isNotBlank() && it.contains("\"title\"") }
+        val phraseResp =
+          try {
+            httpGet(searchUrl.toString())
+          } catch (c: CancellationException) {
+            throw c
+          } catch (_: Throwable) {
+            null
+          }
+        phraseResp?.takeIf { it.isNotBlank() && it.contains("\"title\"") }
           ?: httpGet("$base/hadeeths/list/?language=$langSegment&category_id=1&per_page=20&page=${query.page.coerceAtLeast(1)}")
       } else {
         httpGet("$base/hadeeths/list/?language=$langSegment&category_id=1&per_page=20&page=${query.page.coerceAtLeast(1)}")
@@ -1044,7 +1114,7 @@ class AcademicRestProvider(
     return out
   }
 
-  private fun searchTurathClassical(cleanQ: String): List<BookItem> {
+  private suspend fun searchTurathClassical(cleanQ: String): List<BookItem> {
     val searchTerm =
       cleanQ.trim()
         .takeUnless { it.isBlank() || it.equals("islamic studies", ignoreCase = true) || it.equals("arabic", ignoreCase = true) }
@@ -1121,15 +1191,15 @@ class AcademicRestProvider(
     return out
   }
 
-  private fun searchQuranComV4(cleanQ: String): List<BookItem> {
+  private suspend fun searchQuranComV4(cleanQ: String): List<BookItem> {
     val base = config.endpointUrl.trimEnd('/')
     val cached =
-      sessionCache.getOrPut(descriptor.id) {
+      sessionCache[descriptor.id] ?: run {
         val list = mutableListOf<BookItem>()
         var tafsirErr: Throwable? = null
         var chaptersErr: Throwable? = null
 
-        runCatching {
+        try {
           val tafsirsJson = JSONObject(httpGet("$base/resources/tafsirs"))
           val tafsirs = tafsirsJson.optJSONArray("tafsirs") ?: JSONArray()
           for (i in 0 until tafsirs.length()) {
@@ -1166,9 +1236,13 @@ class AcademicRestProvider(
                 accessLabel = "Quran.com • Tafsir",
               )
           }
-        }.onFailure { tafsirErr = it }
+        } catch (c: CancellationException) {
+          throw c
+        } catch (t: Throwable) {
+          tafsirErr = t
+        }
 
-        runCatching {
+        try {
           val chaptersJson = JSONObject(httpGet("$base/chapters"))
           val chapters = chaptersJson.optJSONArray("chapters") ?: JSONArray()
           for (i in 0 until chapters.length()) {
@@ -1199,13 +1273,17 @@ class AcademicRestProvider(
                 accessLabel = "Quran.com • Open Scripture",
               )
           }
-        }.onFailure { chaptersErr = it }
+        } catch (c: CancellationException) {
+          throw c
+        } catch (t: Throwable) {
+          chaptersErr = t
+        }
 
         if (list.isEmpty() && tafsirErr != null && chaptersErr != null) {
           throw tafsirErr!!
         }
         list
-      }
+      }.also { if (it.isNotEmpty()) sessionCache[descriptor.id] = it }
     return localFilter(cached, cleanQ)
   }
 
@@ -1226,6 +1304,65 @@ class AcademicRestProvider(
 
     fun clearSessionCache() {
       sessionCache.clear()
+    }
+
+    internal fun validateResolvedMagicBytes(
+      providerName: String,
+      option: BookDownloadOption,
+      contentTypeLower: String,
+      dispositionLower: String,
+      rawBytes: ByteArray,
+    ) {
+      val mime = contentTypeLower.substringBefore(';').trim()
+      val nonBookMime =
+        mime == "text/html" ||
+          mime == "application/xhtml+xml" ||
+          mime == "application/json" ||
+          mime == "application/problem+json" ||
+          mime == "text/xml" ||
+          mime == "application/xml" ||
+          "officedocument" in mime ||
+          "msword" in mime ||
+          "vnd.ms-" in mime ||
+          "opendocument" in mime
+      val nonBookDisp =
+        listOf(".docx", ".doc", ".odt", ".pptx", ".ppt", ".xlsx", ".xls", ".html", ".htm", ".xml", ".json")
+          .any { ext -> ext in dispositionLower }
+      if (nonBookMime || nonBookDisp) {
+        throw IllegalStateException(
+          "$providerName returned ${mime.ifBlank { "non-book content" }} instead of a ${option.format.label} book.",
+        )
+      }
+      val latin = String(rawBytes, Charsets.ISO_8859_1)
+      val trimmedLower = latin.trimStart('\uFEFF', ' ', '\t', '\r', '\n').lowercase()
+      if (trimmedLower.startsWith("<!doctype") ||
+        trimmedLower.startsWith("<html") ||
+        trimmedLower.startsWith("<head") ||
+        trimmedLower.startsWith("<?xml") ||
+        trimmedLower.startsWith("{\"")
+      ) {
+        throw IllegalStateException(
+          "$providerName returned a web landing or error page instead of a direct ${option.format.label}.",
+        )
+      }
+      when (option.format) {
+        BookFormat.PDF -> {
+          if (!latin.contains("%PDF-")) {
+            throw IllegalStateException(
+              "$providerName did not return a valid PDF document. Open the official source page instead.",
+            )
+          }
+        }
+        BookFormat.EPUB -> {
+          val isPk = rawBytes.size >= 2 && rawBytes[0] == 'P'.code.toByte() && rawBytes[1] == 'K'.code.toByte()
+          if (!isPk) {
+            throw IllegalStateException(
+              "$providerName did not return a valid EPUB archive. Open the official source page instead.",
+            )
+          }
+        }
+        else -> Unit
+      }
     }
   }
 }

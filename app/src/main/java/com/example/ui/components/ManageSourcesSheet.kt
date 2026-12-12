@@ -1,17 +1,15 @@
 package com.example.ui.components
 
-import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -19,6 +17,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Lock
@@ -27,7 +26,6 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -106,10 +104,32 @@ fun ManageSourcesDialog(
       }
     }
 
-  val enabledCount = providers.count { it.id !in disabledProviderIds }
+  val enabledCount =
+    remember(providers, disabledProviderIds) {
+      providers.count { it.id !in disabledProviderIds }
+    }
+
+  val flatRows =
+    remember(groupedByCategory, expandedCategoryIds, filterText) {
+      val showAll = filterText.isNotBlank()
+      buildList<ManageSourceRow> {
+        groupedByCategory.forEach { (category, catProviders) ->
+          val isExpanded = showAll || category.id in expandedCategoryIds
+          add(ManageSourceRow.CategoryHeader(category, catProviders, isExpanded))
+          if (isExpanded) {
+            catProviders.forEach { provider ->
+              add(ManageSourceRow.ProviderRow(category.id, provider))
+            }
+          }
+        }
+      }
+    }
 
   AlertDialog(
     onDismissRequest = onDismiss,
+    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+    titleContentColor = MaterialTheme.colorScheme.onSurface,
+    textContentColor = MaterialTheme.colorScheme.onSurface,
     title = {
       Column {
         Text(strings.manageSources, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
@@ -183,156 +203,178 @@ fun ManageSourcesDialog(
         }
 
         LazyColumn(
-          modifier = Modifier.fillMaxWidth().weight(1f, fill = false),
+          modifier =
+            Modifier
+              .fillMaxWidth()
+              .weight(1f, fill = false)
+              .heightIn(max = 280.dp)
+              .testTag("manage_sources_lazy_list"),
           verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-          items(groupedByCategory, key = { (cat, _) -> cat.id }) { (category, catProviders) ->
-            val catEnabled = catProviders.count { it.id !in disabledProviderIds }
-            val allCatEnabled = catEnabled == catProviders.size && catProviders.isNotEmpty()
-            val isExpanded = filterText.isNotBlank() || category.id in expandedCategoryIds
-
-            Surface(
-              shape = RoundedCornerShape(12.dp),
-              color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
-              modifier = Modifier.fillMaxWidth(),
-            ) {
-              Column(modifier = Modifier.fillMaxWidth()) {
-                Row(
-                  modifier =
-                    Modifier
-                      .fillMaxWidth()
-                      .clip(RoundedCornerShape(12.dp))
-                      .clickable {
-                        expandedCategoryIds =
-                          if (category.id in expandedCategoryIds) expandedCategoryIds - category.id
-                          else expandedCategoryIds + category.id
-                      }
-                      .padding(horizontal = 10.dp, vertical = 6.dp)
-                      .testTag("source_category_header_${category.id}"),
-                  verticalAlignment = Alignment.CenterVertically,
-                  horizontalArrangement = Arrangement.SpaceBetween,
+          items(
+            items = flatRows,
+            key = { row ->
+              when (row) {
+                is ManageSourceRow.CategoryHeader -> "hdr_${row.category.id}"
+                is ManageSourceRow.ProviderRow -> "src_${row.categoryId}_${row.provider.id}"
+              }
+            },
+            contentType = { row ->
+              when (row) {
+                is ManageSourceRow.CategoryHeader -> "source_category_header"
+                is ManageSourceRow.ProviderRow -> "source_provider_row"
+              }
+            },
+          ) { row ->
+            when (row) {
+              is ManageSourceRow.CategoryHeader -> {
+                val category = row.category
+                val catProviders = row.providers
+                val catEnabled = catProviders.count { it.id !in disabledProviderIds }
+                val allCatEnabled = catEnabled == catProviders.size && catProviders.isNotEmpty()
+                Surface(
+                  shape = RoundedCornerShape(12.dp),
+                  color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                  border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                  modifier = Modifier.fillMaxWidth(),
                 ) {
                   Row(
+                    modifier =
+                      Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable {
+                          expandedCategoryIds =
+                            if (category.id in expandedCategoryIds) expandedCategoryIds - category.id
+                            else expandedCategoryIds + category.id
+                        }
+                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                        .testTag("source_category_header_${category.id}"),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    modifier = Modifier.weight(1f).padding(end = 6.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
                   ) {
-                    Icon(
-                      imageVector = if (isExpanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
-                      contentDescription = null,
-                      tint = MaterialTheme.colorScheme.primary,
-                      modifier = Modifier.size(18.dp),
+                    Row(
+                      verticalAlignment = Alignment.CenterVertically,
+                      horizontalArrangement = Arrangement.spacedBy(6.dp),
+                      modifier = Modifier.weight(1f).padding(end = 6.dp),
+                    ) {
+                      Icon(
+                        imageVector = if (row.isExpanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(18.dp),
+                      )
+                      Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                          text = strings.libraryCategoryTitle(category, lang),
+                          style = MaterialTheme.typography.labelLarge,
+                          fontWeight = FontWeight.Bold,
+                          maxLines = 1,
+                          overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                          text = "$catEnabled / ${catProviders.size}",
+                          style = MaterialTheme.typography.labelSmall,
+                          color = MaterialTheme.colorScheme.primary,
+                        )
+                      }
+                    }
+                    Switch(
+                      checked = allCatEnabled,
+                      onCheckedChange = { checked ->
+                        if (onToggleCategory != null) {
+                          onToggleCategory(category, checked)
+                        } else {
+                          catProviders.forEach { p ->
+                            val isDisabled = p.id in disabledProviderIds
+                            if (checked && isDisabled) onToggleProvider(p.id)
+                            else if (!checked && !isDisabled) onToggleProvider(p.id)
+                          }
+                        }
+                      },
+                      modifier =
+                        Modifier
+                          .minimumInteractiveComponentSize()
+                          .testTag("source_category_toggle_${category.id}"),
                     )
-                    Column(modifier = Modifier.weight(1f)) {
+                  }
+                }
+              }
+
+              is ManageSourceRow.ProviderRow -> {
+                val provider = row.provider
+                val isEnabled = provider.id !in disabledProviderIds
+                Surface(
+                  shape = RoundedCornerShape(10.dp),
+                  color = MaterialTheme.colorScheme.surfaceContainer,
+                  modifier = Modifier.fillMaxWidth().padding(start = 6.dp),
+                ) {
+                  Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                  ) {
+                    Column(
+                      modifier = Modifier.weight(1f).padding(end = 8.dp),
+                      verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
                       Text(
-                        text = strings.libraryCategoryTitle(category, lang),
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.Bold,
+                        text = provider.name,
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                       )
                       Text(
-                        text = "$catEnabled / ${catProviders.size}",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.primary,
+                        text = provider.tagline,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
                       )
-                    }
-                  }
-                  Switch(
-                    checked = allCatEnabled,
-                    onCheckedChange = { checked ->
-                      if (onToggleCategory != null) {
-                        onToggleCategory(category, checked)
-                      } else {
-                        catProviders.forEach { p ->
-                          val isDisabled = p.id in disabledProviderIds
-                          if (checked && isDisabled) onToggleProvider(p.id)
-                          else if (!checked && !isDisabled) onToggleProvider(p.id)
-                        }
-                      }
-                    },
-                    modifier =
-                      Modifier
-                        .minimumInteractiveComponentSize()
-                        .testTag("source_category_toggle_${category.id}"),
-                  )
-                }
-
-                AnimatedVisibility(visible = isExpanded) {
-                  Column(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 4.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                  ) {
-                    catProviders.forEach { provider ->
-                      val isEnabled = provider.id !in disabledProviderIds
-                      HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
                       Row(
-                        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
                       ) {
-                        Column(
-                          modifier = Modifier.weight(1f).padding(end = 8.dp),
-                          verticalArrangement = Arrangement.spacedBy(2.dp),
-                        ) {
-                          Text(
-                            text = provider.name,
-                            style = MaterialTheme.typography.bodyMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                          )
-                          Text(
-                            text = provider.tagline,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                          )
-                          Row(
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                          ) {
-                            SourceBadgeChip(
-                              label = provider.supportedLanguages.take(2).joinToString("/").uppercase(),
-                              isHighlight = false,
-                            )
-                            SourceBadgeChip(
-                              label = strings.accessTypeLabel(provider.accessType),
-                              isHighlight = provider.accessType == SourceAccessType.PUBLIC_DOMAIN,
-                            )
-                            SourceBadgeChip(
-                              label = provider.supportedFormats.take(2).joinToString("/") { it.label },
-                              isHighlight = false,
-                            )
-                            Icon(
-                              imageVector =
-                                when (provider.functionalityStatus) {
-                                  SourceFunctionalityStatus.FULLY_FUNCTIONAL -> Icons.Filled.CheckCircle
-                                  SourceFunctionalityStatus.RESTRICTED, SourceFunctionalityStatus.UNAVAILABLE -> Icons.Filled.Lock
-                                  SourceFunctionalityStatus.SEARCH_ONLY -> Icons.Filled.Public
-                                },
-                              contentDescription = strings.statusLabel(provider.functionalityStatus),
-                              tint =
-                                when (provider.functionalityStatus) {
-                                  SourceFunctionalityStatus.FULLY_FUNCTIONAL -> MaterialTheme.colorScheme.primary
-                                  SourceFunctionalityStatus.RESTRICTED, SourceFunctionalityStatus.UNAVAILABLE -> MaterialTheme.colorScheme.error
-                                  SourceFunctionalityStatus.SEARCH_ONLY -> MaterialTheme.colorScheme.tertiary
-                                },
-                              modifier = Modifier.size(14.dp),
-                            )
-                          }
-                        }
-                        Switch(
-                          checked = isEnabled,
-                          onCheckedChange = { onToggleProvider(provider.id) },
-                          modifier =
-                            Modifier
-                              .minimumInteractiveComponentSize()
-                              .testTag("source_toggle_${provider.id}"),
+                        SourceBadgeChip(
+                          label = provider.supportedLanguages.take(2).joinToString("/").uppercase(),
+                          isHighlight = false,
+                        )
+                        SourceBadgeChip(
+                          label = strings.accessTypeLabel(provider.accessType),
+                          isHighlight = provider.accessType == SourceAccessType.PUBLIC_DOMAIN,
+                        )
+                        SourceBadgeChip(
+                          label = provider.supportedFormats.take(2).joinToString("/") { it.label },
+                          isHighlight = false,
+                        )
+                        Icon(
+                          imageVector =
+                            when (provider.functionalityStatus) {
+                              SourceFunctionalityStatus.FULLY_FUNCTIONAL -> Icons.Filled.CheckCircle
+                              SourceFunctionalityStatus.RESTRICTED -> Icons.Filled.Lock
+                              SourceFunctionalityStatus.UNAVAILABLE -> Icons.Filled.CloudOff
+                              SourceFunctionalityStatus.SEARCH_ONLY -> Icons.Filled.Public
+                            },
+                          contentDescription = strings.statusLabel(provider.functionalityStatus),
+                          tint =
+                            when (provider.functionalityStatus) {
+                              SourceFunctionalityStatus.FULLY_FUNCTIONAL -> MaterialTheme.colorScheme.primary
+                              SourceFunctionalityStatus.RESTRICTED, SourceFunctionalityStatus.UNAVAILABLE -> MaterialTheme.colorScheme.error
+                              SourceFunctionalityStatus.SEARCH_ONLY -> MaterialTheme.colorScheme.tertiary
+                            },
+                          modifier = Modifier.size(14.dp),
                         )
                       }
                     }
+                    Switch(
+                      checked = isEnabled,
+                      onCheckedChange = { onToggleProvider(provider.id) },
+                      modifier =
+                        Modifier
+                          .minimumInteractiveComponentSize()
+                          .testTag("source_toggle_${provider.id}"),
+                    )
                   }
                 }
               }
@@ -351,6 +393,19 @@ fun ManageSourcesDialog(
     },
     modifier = Modifier.testTag("manage_sources_dialog"),
   )
+}
+
+private sealed interface ManageSourceRow {
+  data class CategoryHeader(
+    val category: LibraryCategory,
+    val providers: List<ProviderDescriptor>,
+    val isExpanded: Boolean,
+  ) : ManageSourceRow
+
+  data class ProviderRow(
+    val categoryId: String,
+    val provider: ProviderDescriptor,
+  ) : ManageSourceRow
 }
 
 @Composable

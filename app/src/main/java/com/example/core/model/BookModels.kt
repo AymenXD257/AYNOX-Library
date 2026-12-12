@@ -1,5 +1,6 @@
 package com.example.core.model
 
+import androidx.compose.runtime.Immutable
 import com.squareup.moshi.JsonClass
 
 enum class BookFormat(val label: String, val extension: String) {
@@ -63,11 +64,29 @@ enum class YearFilter(val label: String) {
 
 enum class SortOption(val label: String) {
   RELEVANCE("Most Relevant"),
-  POPULARITY("Popularity"),
+  MOST_LIKED("Most Liked"),
+  MOST_VIEWED("Most Viewed"),
+  MOST_DOWNLOADED("Most Downloaded"),
+  HIGHEST_RATED("Highest Rated"),
+  MOST_CITED("Most Cited"),
+  DATE_DESC("Newest First"),
+  POPULARITY("Most Popular"),
   TITLE_ASC("Title A–Z"),
   AUTHOR_ASC("Author A–Z"),
-  DATE_DESC("Newest"),
   DATE_ASC("Oldest"),
+  ;
+
+  companion object {
+    val searchPrimarySorts: List<SortOption> =
+      listOf(
+        RELEVANCE,
+        MOST_LIKED,
+        MOST_VIEWED,
+        MOST_DOWNLOADED,
+        HIGHEST_RATED,
+        DATE_DESC,
+      )
+  }
 }
 
 enum class PriceFilter(val label: String) {
@@ -93,6 +112,7 @@ enum class BookAvailabilityState(val label: String) {
   PROVIDER_RESTRICTED("Provider-Restricted"),
 }
 
+@Immutable
 @JsonClass(generateAdapter = true)
 data class BookDownloadOption(
   val format: BookFormat,
@@ -102,6 +122,7 @@ data class BookDownloadOption(
   val fileSizeBytes: Long? = null,
 )
 
+@Immutable
 @JsonClass(generateAdapter = true)
 data class BookItem(
   val id: String,
@@ -132,20 +153,123 @@ data class BookItem(
   val fileSizeBytes: Long? = null,
   val downloadCount: Int? = null,
   val additionalSources: List<String> = emptyList(),
+  val likesCount: Int? = null,
+  val likesSource: String? = null,
+  val viewsCount: Int? = null,
+  val viewsSource: String? = null,
+  val downloadsSource: String? = null,
+  val averageRating: Double? = null,
+  val ratingsCount: Int? = null,
+  val ratingsSource: String? = null,
+  val citationsOrReadsCount: Int? = null,
+  val citationsSource: String? = null,
+  val starsCount: Int? = null,
+  val starsSource: String? = null,
+  val readingLogAddsCount: Int? = null,
+  val readingLogSource: String? = null,
+  val wantToReadAddsCount: Int? = null,
+  val wantToReadSource: String? = null,
+  val editionsCount: Int? = null,
+  val editionsSource: String? = null,
 ) {
+  val hasAnyPopularityMetric: Boolean
+    get() =
+      (likesCount != null && likesCount > 0) ||
+        (viewsCount != null && viewsCount > 0) ||
+        (downloadCount != null && downloadCount > 0) ||
+        (averageRating != null && averageRating > 0.0) ||
+        (citationsOrReadsCount != null && citationsOrReadsCount > 0) ||
+        (starsCount != null && starsCount > 0) ||
+        (readingLogAddsCount != null && readingLogAddsCount > 0) ||
+        (wantToReadAddsCount != null && wantToReadAddsCount > 0) ||
+        (editionsCount != null && editionsCount > 0)
+
+  fun weightedRatingScore(): Double {
+    val raw = averageRating?.takeIf { it > 0.0 } ?: return 0.0
+    val clamped = raw.coerceIn(0.0, 5.0)
+    val count = ratingsCount?.takeIf { it > 0 }?.toDouble() ?: 3.0
+    val priorWeight = 10.0
+    val priorMean = 3.5
+    return ((count * clamped) + (priorWeight * priorMean)) / (count + priorWeight)
+  }
+
+  fun comparablePopularityScore(): Double {
+    var weightedSum = 0.0
+    var totalWeight = 0.0
+    var presentSignals = 0
+
+    likesCount?.takeIf { it > 0 }?.let { likes ->
+      val norm = (kotlin.math.ln(1.0 + likes) / kotlin.math.ln(1.0 + 5_000.0)).coerceIn(0.0, 1.0)
+      weightedSum += norm * 1.0
+      totalWeight += 1.0
+      presentSignals++
+    }
+    starsCount?.takeIf { it > 0 }?.let { stars ->
+      val norm = (kotlin.math.ln(1.0 + stars) / kotlin.math.ln(1.0 + 10_000.0)).coerceIn(0.0, 1.0)
+      weightedSum += norm * 0.95
+      totalWeight += 0.95
+      presentSignals++
+    }
+    viewsCount?.takeIf { it > 0 }?.let { views ->
+      val norm = (kotlin.math.ln(1.0 + views) / kotlin.math.ln(1.0 + 100_000.0)).coerceIn(0.0, 1.0)
+      weightedSum += norm * 1.0
+      totalWeight += 1.0
+      presentSignals++
+    }
+    downloadCount?.takeIf { it > 0 }?.let { downloads ->
+      val norm = (kotlin.math.ln(1.0 + downloads) / kotlin.math.ln(1.0 + 50_000.0)).coerceIn(0.0, 1.0)
+      weightedSum += norm * 1.0
+      totalWeight += 1.0
+      presentSignals++
+    }
+    if (averageRating != null && averageRating > 0.0) {
+      val norm = (weightedRatingScore() / 5.0).coerceIn(0.0, 1.0)
+      weightedSum += norm * 0.95
+      totalWeight += 0.95
+      presentSignals++
+    }
+    citationsOrReadsCount?.takeIf { it > 0 }?.let { citations ->
+      val norm = (kotlin.math.ln(1.0 + citations) / kotlin.math.ln(1.0 + 5_000.0)).coerceIn(0.0, 1.0)
+      weightedSum += norm * 0.90
+      totalWeight += 0.90
+      presentSignals++
+    }
+    readingLogAddsCount?.takeIf { it > 0 }?.let { logs ->
+      val norm = (kotlin.math.ln(1.0 + logs) / kotlin.math.ln(1.0 + 20_000.0)).coerceIn(0.0, 1.0)
+      weightedSum += norm * 0.85
+      totalWeight += 0.85
+      presentSignals++
+    }
+    wantToReadAddsCount?.takeIf { it > 0 }?.let { wants ->
+      val norm = (kotlin.math.ln(1.0 + wants) / kotlin.math.ln(1.0 + 10_000.0)).coerceIn(0.0, 1.0)
+      weightedSum += norm * 0.85
+      totalWeight += 0.85
+      presentSignals++
+    }
+    editionsCount?.takeIf { it > 0 }?.let { editions ->
+      val norm = (kotlin.math.ln(1.0 + editions) / kotlin.math.ln(1.0 + 200.0)).coerceIn(0.0, 1.0)
+      weightedSum += norm * 0.70
+      totalWeight += 0.70
+      presentSignals++
+    }
+    if (presentSignals == 0 || totalWeight <= 0.0) return 0.0
+    val base = weightedSum / totalWeight
+    val corroboration = (presentSignals - 1) * 0.03
+    return (base + corroboration).coerceIn(0.0, 1.0)
+  }
   val primaryAuthor: String
     get() = authors.firstOrNull()?.takeIf { it.isNotBlank() } ?: "Unknown Author"
 
   val isRtlLanguage: Boolean
     get() =
-      language.lowercase().startsWith("ar") ||
-        language.lowercase().startsWith("fa") ||
-        language.lowercase().startsWith("he") ||
-        language.lowercase().startsWith("ur") ||
+      language.startsWith("ar", ignoreCase = true) ||
+        language.startsWith("fa", ignoreCase = true) ||
+        language.startsWith("he", ignoreCase = true) ||
+        language.startsWith("ur", ignoreCase = true) ||
         containsArabicScript(title)
 
   val publishedYearInt: Int?
-    get() = Regex("""\b(1\d{3}|20\d{2})\b""").find(publishedDate.orEmpty())?.value?.toIntOrNull()
+    get() = parsePublishedYearFast(publishedDate)
 
   val dedupKey: String
     get() {
@@ -174,14 +298,47 @@ data class BookItem(
     }
 
   companion object {
+    private fun parsePublishedYearFast(raw: String?): Int? {
+      if (raw == null || raw.length < 4) return null
+      val len = raw.length
+      var i = 0
+      while (i <= len - 4) {
+        val c0 = raw[i]
+        val c1 = raw[i + 1]
+        val c2 = raw[i + 2]
+        val c3 = raw[i + 3]
+        if ((c0 == '1' || (c0 == '2' && c1 == '0')) &&
+          c1 in '0'..'9' &&
+          c2 in '0'..'9' &&
+          c3 in '0'..'9'
+        ) {
+          val beforeOk = i == 0 || !(raw[i - 1].isLetterOrDigit() || raw[i - 1] == '_')
+          val afterIdx = i + 4
+          val afterOk = afterIdx == len || !(raw[afterIdx].isLetterOrDigit() || raw[afterIdx] == '_')
+          if (beforeOk && afterOk) {
+            return (c0 - '0') * 1000 + (c1 - '0') * 100 + (c2 - '0') * 10 + (c3 - '0')
+          }
+        }
+        i++
+      }
+      return null
+    }
+
     fun containsArabicScript(text: String): Boolean =
       text.any { ch -> ch in '\u0600'..'\u06FF' || ch in '\u0750'..'\u077F' || ch in '\u08A0'..'\u08FF' }
 
-    fun normalizeForDedup(raw: String): String =
-      raw
-        .lowercase()
-        .replace(Regex("[^\\p{L}\\p{Nd}]"), "")
-        .take(60)
+    fun normalizeForDedup(raw: String): String {
+      if (raw.isEmpty()) return ""
+      val sb = StringBuilder(minOf(raw.length, 60))
+      for (i in 0 until raw.length) {
+        val ch = raw[i]
+        if (ch.isLetter() || ch.isDigit()) {
+          sb.append(ch.lowercaseChar())
+          if (sb.length >= 60) break
+        }
+      }
+      return sb.toString()
+    }
   }
 }
 
@@ -376,6 +533,7 @@ enum class LibraryCategory(
   }
 }
 
+@Immutable
 data class ProviderDescriptor(
   val id: String,
   val name: String,
@@ -396,6 +554,7 @@ data class ProviderDescriptor(
   val adapterType: String = "BookProvider",
 )
 
+@Immutable
 data class ProviderStatus(
   val providerId: String,
   val providerName: String,
@@ -477,6 +636,7 @@ data class UnifiedSearchResponse(
   val noExactMatchesFound: Boolean = false,
 )
 
+@Immutable
 data class LiveSuggestionsPayload(
   val matchingCachedBooks: List<BookItem> = emptyList(),
   val matchingTitles: List<String> = emptyList(),

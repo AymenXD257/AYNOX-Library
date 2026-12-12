@@ -4,6 +4,7 @@ import com.example.core.model.BookDownloadOption
 import com.example.core.model.BookFormat
 import com.example.core.model.BookItem
 import com.example.core.model.ProviderTier
+import com.example.core.network.CoverUrlHelper
 import java.io.ByteArrayInputStream
 import javax.xml.parsers.DocumentBuilderFactory
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -47,7 +48,8 @@ object OpdsAtomParser {
       var priceText: String? = null
       var buyUrl: String? = null
       var alternateUrl: String? = null
-      var coverUrl: String? = null
+      val fullCoverCandidates = mutableListOf<String>()
+      val thumbCoverCandidates = mutableListOf<String>()
       val authors = mutableListOf<String>()
       val subjects = mutableListOf<String>()
       val downloads = mutableListOf<BookDownloadOption>()
@@ -89,8 +91,13 @@ object OpdsAtomParser {
             val resolved = resolveUrl(feedBaseUrl, href)
             if (resolved.isNotBlank()) {
               when {
-                rel.contains("image") || rel.contains("thumbnail") || type.startsWith("image/") ->
-                  if (coverUrl == null) coverUrl = resolved
+                rel.contains("image") || rel.contains("thumbnail") || type.startsWith("image/") -> {
+                  if ("thumbnail" in rel) {
+                    thumbCoverCandidates += resolved
+                  } else {
+                    fullCoverCandidates += resolved
+                  }
+                }
                 rel.contains("buy") ->
                   buyUrl = resolved
                 rel.contains("alternate") && type.contains("html") ->
@@ -113,6 +120,11 @@ object OpdsAtomParser {
 
       if (title.isBlank() && downloads.isEmpty()) continue
       val isFree = tier == ProviderTier.FREE || priceText == null || priceText.contains("0.00")
+      val bestCoverUrl =
+        CoverUrlHelper.selectBestCoverUrl(
+          candidates = fullCoverCandidates + thumbCoverCandidates,
+          baseUrl = feedBaseUrl,
+        )
       books +=
         BookItem(
           id = "${providerId}_${(id.ifBlank { title }).hashCode().toUInt()}",
@@ -126,7 +138,7 @@ object OpdsAtomParser {
           subjects = subjects.distinct().take(5),
           language = language,
           publishedDate = issued,
-          coverUrl = coverUrl,
+          coverUrl = bestCoverUrl,
           downloadOptions = downloads.distinctBy { it.url },
           previewUrl = alternateUrl ?: buyUrl,
           buyUrl = buyUrl,
@@ -174,10 +186,19 @@ object OpdsAtomParser {
       val description = meta.optString("description").trim().takeIf { it.isNotBlank() }
       val published = meta.optString("published").trim().take(10).takeIf { it.isNotBlank() }
 
-      var coverUrl: String? = null
+      val coverCandidates = mutableListOf<String>()
       val imagesArr = pub.optJSONArray("images")
-      if (imagesArr != null && imagesArr.length() > 0) {
-        coverUrl = resolveUrl(feedBaseUrl, imagesArr.optJSONObject(0)?.optString("href").orEmpty()).takeIf { it.isNotBlank() }
+      if (imagesArr != null) {
+        val sized = mutableListOf<Pair<Int, String>>()
+        for (imgIdx in 0 until imagesArr.length()) {
+          val imgObj = imagesArr.optJSONObject(imgIdx) ?: continue
+          val href = resolveUrl(feedBaseUrl, imgObj.optString("href"))
+          if (href.isNotBlank()) {
+            val w = imgObj.optInt("width", 0)
+            sized += (w to href)
+          }
+        }
+        sized.sortedByDescending { it.first }.forEach { coverCandidates += it.second }
       }
 
       val downloads = mutableListOf<BookDownloadOption>()
@@ -191,6 +212,8 @@ object OpdsAtomParser {
           val type = link.optString("type").lowercase()
           val rel = link.optString("rel").lowercase()
           when {
+            rel.contains("image") || rel.contains("thumbnail") || rel.contains("cover") || type.startsWith("image/") ->
+              coverCandidates += href
             type.contains("epub") || href.endsWith(".epub", true) ->
               downloads += BookDownloadOption(BookFormat.EPUB, href, "application/epub+zip", "EPUB")
             type.contains("pdf") || href.endsWith(".pdf", true) ->
@@ -213,7 +236,7 @@ object OpdsAtomParser {
           subjects = subjects.distinct().take(5),
           language = language,
           publishedDate = published,
-          coverUrl = coverUrl,
+          coverUrl = CoverUrlHelper.selectBestCoverUrl(coverCandidates, baseUrl = feedBaseUrl),
           downloadOptions = downloads.distinctBy { it.url },
           previewUrl = previewUrl,
           isFree = tier == ProviderTier.FREE,

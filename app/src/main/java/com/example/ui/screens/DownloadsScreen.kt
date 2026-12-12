@@ -41,6 +41,9 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -54,11 +57,17 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.core.i18n.LocalAynoxStrings
+import com.example.core.model.BookIdentityHelper
 import com.example.core.model.ProviderTier
 import com.example.data.local.DownloadedBookEntity
+import com.example.data.local.DownloadedBookFormatEntity
+import com.example.data.repository.DownloadRepository
 import com.example.data.repository.DownloadStatus
 import com.example.data.repository.DownloadTaskInfo
 import com.example.ui.components.BookCoverThumbnail
+import com.example.ui.components.PendingRemoveFormatTarget
+import com.example.ui.components.RemoveFormatDownloadDialog
+import com.example.ui.components.formatFileSizeDisplay
 import com.example.ui.viewmodel.LibraryViewModel
 
 @Composable
@@ -68,15 +77,57 @@ fun DownloadsScreen(
   onBack: (() -> Unit)? = null,
   onOpenExternalUrl: (String) -> Unit = {},
   modifier: Modifier = Modifier,
+  onOpenReaderFormat: (bookId: String, format: String) -> Unit = { id, _ -> onOpenReader(id) },
 ) {
   if (onBack != null) {
     BackHandler(onBack = onBack)
   }
   val strings = LocalAynoxStrings.current
-  val tasks by viewModel.downloadTasks.collectAsStateWithLifecycle()
+  val formatTasks by viewModel.formatDownloadTasks.collectAsStateWithLifecycle()
+  val legacyTasks by viewModel.downloadTasks.collectAsStateWithLifecycle()
   val downloadedBooks by viewModel.downloadedBooks.collectAsStateWithLifecycle()
-  val activeOrHistoricalTasks = tasks.values.toList()
-  val completedOffline = downloadedBooks.filter { !it.isImported }
+  val downloadedFormats by viewModel.downloadedFormats.collectAsStateWithLifecycle()
+  val cachedBooksById by viewModel.cachedBooksById.collectAsStateWithLifecycle()
+  val openReaderKeys by viewModel.openReaderKeys.collectAsStateWithLifecycle()
+  val missingFormatKeys by viewModel.missingFormatKeys.collectAsStateWithLifecycle()
+  var pendingRemoveFormat by remember { mutableStateOf<PendingRemoveFormatTarget?>(null) }
+
+  val booksById = remember(downloadedBooks) { downloadedBooks.associateBy { it.bookId } }
+  val activeOrHistoricalTasks =
+    remember(formatTasks, legacyTasks) {
+      val raw = if (formatTasks.isNotEmpty()) formatTasks.values.toList() else legacyTasks.values.toList()
+      raw.distinctBy { "${it.book.id}_${it.option.format.name}_${BookIdentityHelper.fnv1a64Hex(it.option.url).take(8)}" }
+    }
+  val completedOfflineFormats =
+    remember(downloadedFormats, downloadedBooks) {
+      val fromTable = downloadedFormats.filter { !it.isImported }
+      val raw =
+        if (fromTable.isNotEmpty()) {
+          fromTable
+        } else {
+          downloadedBooks.filter { !it.isImported }.map { b ->
+            DownloadedBookFormatEntity(
+              bookId = b.bookId,
+              format = b.format.uppercase(),
+              localFilePath = b.localFilePath,
+              fileSizeBytes = b.fileSizeBytes,
+              fileHash = b.fileHash,
+              sourceUrl = b.sourceUrl,
+              downloadedAt = b.downloadedAt,
+              lastReadAt = b.lastReadAt,
+              currentChapterIndex = b.currentChapterIndex,
+              currentScrollOffset = b.currentScrollOffset,
+              currentPdfPage = b.currentPdfPage,
+              totalChaptersOrPages = b.totalChaptersOrPages,
+              progressPercent = b.progressPercent,
+              isRtl = b.isRtl,
+              isImported = b.isImported,
+              isDrmProtected = b.isDrmProtected,
+            )
+          }
+        }
+      raw.distinctBy { "dl_fmt_${it.bookId}_${it.format}" }
+    }
 
   Box(modifier = modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
     LazyColumn(
@@ -97,7 +148,7 @@ fun DownloadsScreen(
           Column {
             Text(strings.downloadsTitle, style = MaterialTheme.typography.headlineMedium)
             Text(
-              text = "${activeOrHistoricalTasks.size} active/recent • ${completedOffline.size} downloaded files",
+              text = strings.activeQueuedCountFormat.format(activeOrHistoricalTasks.size, completedOfflineFormats.size),
               style = MaterialTheme.typography.bodySmall,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -105,7 +156,7 @@ fun DownloadsScreen(
         }
       }
 
-      if (activeOrHistoricalTasks.isEmpty() && completedOffline.isEmpty()) {
+      if (activeOrHistoricalTasks.isEmpty() && completedOfflineFormats.isEmpty()) {
         item {
           Surface(
             shape = RoundedCornerShape(20.dp),
@@ -137,34 +188,80 @@ fun DownloadsScreen(
 
       if (activeOrHistoricalTasks.isNotEmpty()) {
         item { Text("Transfer Queue", style = MaterialTheme.typography.titleMedium) }
-        items(activeOrHistoricalTasks, key = { it.book.id }) { task ->
+        items(
+          activeOrHistoricalTasks,
+          key = { "${it.book.id}_${it.option.format.name}_${BookIdentityHelper.fnv1a64Hex(it.option.url).take(8)}" },
+        ) { task ->
+          val fmt = task.option.format.name
           DownloadTaskCard(
             task = task,
-            onPause = { viewModel.pauseDownload(task.book.id) },
-            onResume = { viewModel.resumeDownload(task.book.id) },
-            onCancel = { viewModel.cancelDownload(task.book.id) },
-            onRetry = { viewModel.retryDownload(task.book.id) },
-            onDismiss = { viewModel.dismissTask(task.book.id) },
-            onOpenReader = { onOpenReader(task.book.id) },
+            onPause = { viewModel.pauseFormatDownload(task.book.id, fmt) },
+            onResume = { viewModel.resumeFormatDownload(task.book.id, fmt) },
+            onCancel = { viewModel.cancelFormatDownload(task.book.id, fmt) },
+            onRetry = { viewModel.retryFormatDownload(task.book.id, fmt) },
+            onDismiss = { viewModel.dismissFormatTask(task.book.id, fmt) },
+            onOpenReader = { onOpenReaderFormat(task.book.id, fmt) },
             onOpenExternalUrl = onOpenExternalUrl,
           )
         }
       }
 
-      if (completedOffline.isNotEmpty()) {
+      if (completedOfflineFormats.isNotEmpty()) {
         item {
           Spacer(Modifier.height(4.dp))
-          Text("Completed Offline Files", style = MaterialTheme.typography.titleMedium)
+          Text(strings.downloadedFormatsTitle, style = MaterialTheme.typography.titleMedium)
         }
-        items(completedOffline, key = { "dl_${it.bookId}" }) { book ->
-          CompletedDownloadRow(
-            book = book,
-            onOpenReader = { onOpenReader(book.bookId) },
-            onDelete = { viewModel.deleteBook(book) },
+        items(completedOfflineFormats, key = { "dl_fmt_${it.bookId}_${it.format}" }) { fmtEntry ->
+          val bookMeta = booksById[fmtEntry.bookId]
+          val cachedMeta = cachedBooksById[fmtEntry.bookId]
+          val title = bookMeta?.title ?: cachedMeta?.title ?: fmtEntry.bookId
+          val coverUrl = bookMeta?.coverUrl ?: cachedMeta?.coverUrl
+          val isPremium = (bookMeta?.tier == "PREMIUM") || (cachedMeta?.tier == ProviderTier.PREMIUM)
+          val providerName = bookMeta?.providerName ?: cachedMeta?.providerName ?: "AYNOX"
+          val fKey = DownloadRepository.formatTaskKey(fmtEntry.bookId, fmtEntry.format)
+          val isOpenInReader = fKey in openReaderKeys || fmtEntry.localFilePath in openReaderKeys
+          val isFileMissing = fKey in missingFormatKeys
+
+          CompletedFormatDownloadRow(
+            title = title,
+            coverUrl = coverUrl,
+            isPremium = isPremium,
+            providerName = providerName,
+            formatEntry = fmtEntry,
+            isOpenInReader = isOpenInReader,
+            isFileMissing = isFileMissing,
+            openTag = "downloads_open_format_${fmtEntry.bookId}_${fmtEntry.format}",
+            deleteTag = "downloads_delete_format_${fmtEntry.bookId}_${fmtEntry.format}",
+            onOpenReader = { onOpenReaderFormat(fmtEntry.bookId, fmtEntry.format) },
+            onRequestDelete = {
+              pendingRemoveFormat =
+                PendingRemoveFormatTarget(
+                  bookId = fmtEntry.bookId,
+                  bookTitle = title,
+                  format = fmtEntry.format.uppercase(),
+                  fileSizeBytes = fmtEntry.fileSizeBytes,
+                )
+            },
           )
         }
       }
     }
+  }
+
+  pendingRemoveFormat?.let { target ->
+    RemoveFormatDownloadDialog(
+      target = target,
+      onConfirmRemove = {
+        pendingRemoveFormat = null
+        viewModel.deleteDownloadedFormat(
+          bookId = target.bookId,
+          format = target.format,
+          deletedMessage = { strings.formatRemovedMsgFormat.format(target.format) },
+          blockedMessage = strings.formatBlockedInReaderMsgFormat.format(target.format),
+        )
+      },
+      onDismiss = { pendingRemoveFormat = null },
+    )
   }
 }
 
@@ -301,11 +398,33 @@ private fun DownloadTaskCard(
 }
 
 @Composable
-private fun CompletedDownloadRow(
-  book: DownloadedBookEntity,
+private fun CompletedFormatDownloadRow(
+  title: String,
+  coverUrl: String?,
+  isPremium: Boolean,
+  providerName: String,
+  formatEntry: DownloadedBookFormatEntity,
+  isOpenInReader: Boolean,
+  isFileMissing: Boolean,
+  openTag: String,
+  deleteTag: String,
   onOpenReader: () -> Unit,
-  onDelete: () -> Unit,
+  onRequestDelete: () -> Unit,
 ) {
+  val strings = LocalAynoxStrings.current
+  val statusText =
+    when {
+      isOpenInReader -> strings.formatStatusOpenInReader
+      isFileMissing -> strings.formatStatusMissingFile
+      else -> strings.formatStatusDownloaded
+    }
+  val statusColor =
+    when {
+      isOpenInReader -> MaterialTheme.colorScheme.tertiary
+      isFileMissing -> MaterialTheme.colorScheme.error
+      else -> MaterialTheme.colorScheme.primary
+    }
+
   Card(
     shape = RoundedCornerShape(14.dp),
     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -317,25 +436,56 @@ private fun CompletedDownloadRow(
       horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
       BookCoverThumbnail(
-        coverUrl = book.coverUrl,
-        title = book.title,
-        isPremium = book.tier == "PREMIUM",
+        coverUrl = coverUrl,
+        title = title,
+        isPremium = isPremium,
         modifier = Modifier.width(48.dp).height(68.dp),
       )
-      Column(modifier = Modifier.weight(1f)) {
-        Text(book.title, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+      Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+        Text(title, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Row(
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          Surface(
+            shape = RoundedCornerShape(6.dp),
+            color = MaterialTheme.colorScheme.primaryContainer,
+          ) {
+            Text(
+              text = formatEntry.format,
+              style = MaterialTheme.typography.labelSmall,
+              fontWeight = FontWeight.Bold,
+              modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+            )
+          }
+          Text(
+            text = "${formatFileSizeDisplay(formatEntry.fileSizeBytes)} • $statusText",
+            style = MaterialTheme.typography.labelSmall,
+            color = statusColor,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+          )
+        }
         Text(
-          text = "${book.format} • ${formatBytesDl(book.fileSizeBytes)} • ${book.providerName}",
+          text = providerName,
           style = MaterialTheme.typography.labelSmall,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
-          fontWeight = FontWeight.Medium,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
         )
       }
-      IconButton(onClick = onOpenReader, modifier = Modifier.minimumInteractiveComponentSize()) {
-        Icon(Icons.AutoMirrored.Filled.MenuBook, contentDescription = "Open offline")
+      if (!isFileMissing) {
+        IconButton(onClick = onOpenReader, modifier = Modifier.minimumInteractiveComponentSize().testTag(openTag)) {
+          Icon(Icons.AutoMirrored.Filled.MenuBook, contentDescription = strings.openFormatLabel.format(formatEntry.format))
+        }
       }
-      IconButton(onClick = onDelete, modifier = Modifier.minimumInteractiveComponentSize()) {
-        Icon(Icons.Filled.Delete, contentDescription = "Delete download")
+      IconButton(onClick = onRequestDelete, modifier = Modifier.minimumInteractiveComponentSize().testTag(deleteTag)) {
+        Icon(
+          imageVector = Icons.Filled.Delete,
+          contentDescription = "${strings.removeDownloadLabel} (${formatEntry.format})",
+          tint = MaterialTheme.colorScheme.error,
+        )
       }
     }
   }

@@ -62,6 +62,7 @@ enum class HomeCategoryId(
 
   companion object {
     val ordered: List<HomeCategoryId> = entries.sortedBy { it.order }
+    val topicFilterable: List<HomeCategoryId> = ordered.filter { it.isTopicFilterable }
   }
 }
 
@@ -103,7 +104,9 @@ object HomeCategoryClassifier {
       "math", "mathematics", "mathematiques", "algebra", "algebre", "analyse", "analysis",
       "calculus", "calcul", "geometry", "geometrie", "topology", "topologie", "probability",
       "probabilite", "statistics", "statistique", "linear algebra", "number theory",
-      "differential", "integral", "trigonometry", "combinatorics", "exo7", "numdam",
+      "differential", "integral", "trigonometry", "combinatorics", "combinatoire", "discrete math",
+      "graph theory", "galois", "laplace", "fourier", "convex optimization",
+      "exo7", "numdam", "bibmath", "culturemath", "oeis", "dlmf",
       "رياضيات", "جبر", "تحليل", "هندسة", "احتمالات", "إحصاء", "تفاضل", "تكامل",
     )
 
@@ -213,9 +216,18 @@ object HomeCategoryClassifier {
 
   private val academicProviderIds: Set<String> =
     setOf(
-      "arxiv", "hal", "openstax", "doab", "oapen", "core", "openalex", "semantic_scholar",
-      "crossref", "exo7", "numdam", "theses_fr", "persee", "erudit", "openedition",
+      "arxiv", "hal", "openstax", "doab", "oapen", "core", "core_ac_uk", "openalex", "semantic_scholar",
+      "crossref", "exo7", "numdam", "bibmath_net", "oeis_sequences", "culturemath_ens", "dlmf_nist",
+      "pauls_math_notes", "openlogic_project", "milne_math_notes", "axler_math_books",
+      "boyd_stanford_math", "jirka_lebl_math", "discrete_math_open", "stitz_zeager_math",
+      "stacks_project", "evan_chen_napkin",
+      "theses_fr", "persee", "erudit", "openedition",
       "mit_ocw", "harvard_dash", "cern_cds", "nasa_ntrs",
+      "dumas_oai", "sudoc_sru", "nakala_fr", "zbmath_open", "huggingface_papers", "pmlr_catalog",
+      "psyarxiv_osf", "edarxiv_osf", "arabixiv_osf", "socarxiv_osf", "engrxiv_osf", "eartharxiv_osf",
+      "chlef_ds7", "tlemcen_ds7", "batna1_ds7", "enp_ds7", "tiaret_ds7", "biskra_dz_oai",
+      "ouargla_dz_oai", "aub_ds7", "najah_ds7", "aucegypt_oai", "uaeu_scholarworks_oai",
+      "epfl_oai", "eth_zurich_oai", "georgia_tech_ds7",
     )
 
   private val academicTopicIds: Set<HomeCategoryId> =
@@ -284,11 +296,42 @@ object HomeCategoryClassifier {
     return true
   }
 
+  private data class ClassificationCacheKey(
+    val providerId: String,
+    val title: String,
+    val subtitle: String?,
+    val subjects: List<String>,
+    val authors: List<String>,
+    val descPrefix: String?,
+    val hasDownloads: Boolean,
+  )
+
+  private val classificationCache: MutableMap<ClassificationCacheKey, BookClassification> =
+    java.util.Collections.synchronizedMap(
+      object : java.util.LinkedHashMap<ClassificationCacheKey, BookClassification>(512, 0.75f, true) {
+        override fun removeEldestEntry(
+          eldest: MutableMap.MutableEntry<ClassificationCacheKey, BookClassification>,
+        ): Boolean = size > 600
+      },
+    )
+
   /**
    * Single-pass book classification computing both topic categories (4..13) and academic
-   * popularity using pre-normalized keywords and pre-compiled boundary regexes.
+   * popularity using pre-normalized keywords, pre-compiled boundary regexes, and a bounded LRU cache.
    */
   fun classifyBook(book: BookItem): BookClassification {
+    val cacheKey =
+      ClassificationCacheKey(
+        providerId = book.providerId,
+        title = book.title,
+        subtitle = book.subtitle,
+        subjects = book.subjects,
+        authors = book.authors,
+        descPrefix = book.description?.let { if (it.length > 360) it.substring(0, 360) else it },
+        hasDownloads = book.hasAnyPopularityMetric,
+      )
+    classificationCache[cacheKey]?.let { return it }
+
     val combinedForTopicsAndAcad = buildTopicCombinedText(book)
     val normHaystack = SearchTextNormalizer.normalize(combinedForTopicsAndAcad)
     val rawLower = buildRawLowerText(book)
@@ -312,9 +355,16 @@ object HomeCategoryClassifier {
     }
 
     when (book.providerId) {
-      "exo7", "numdam", "exo7_cours", "exo7_exercices", "exo7_logique", "numdam_oai", "hal_math" -> matched += HomeCategoryId.MATHEMATICS
-      "dblp", "inria", "hal_inria", "free_prog_books_en", "free_prog_books_ar", "free_prog_books_fr" -> matched += HomeCategoryId.CS_PROGRAMMING
-      "cern_cds", "nasa_ntrs", "cern_cds_oai", "hal_physics" -> matched += HomeCategoryId.PHYSICS
+      "exo7", "numdam", "exo7_cours", "exo7_exercices", "exo7_logique", "numdam_oai", "hal_math", "zbmath_open", "gh_think_stats", "mpra_oai",
+      "bibmath_net", "oeis_sequences", "culturemath_ens", "dlmf_nist", "pauls_math_notes", "openlogic_project",
+      "milne_math_notes", "axler_math_books", "boyd_stanford_math", "jirka_lebl_math", "discrete_math_open",
+      "stitz_zeager_math", "stacks_project", "evan_chen_napkin",
+      -> matched += HomeCategoryId.MATHEMATICS
+      "dblp", "inria", "hal_inria", "free_prog_books_en", "free_prog_books_ar", "free_prog_books_fr", "huggingface_papers", "pmlr_catalog", "ietf_rfc", "gh_stanford_cs221", "gh_stanford_cs229", "gh_stanford_cs230", "gh_think_python", "gh_awesome_algo", "gh_awesome_ml", "gh_awesome_ai", "gh_awesome_dl", "gh_awesome_nlp", "gh_awesome_python", "gh_awesome_rust", "gh_awesome_security", "iacr_eprint_oai" -> matched += HomeCategoryId.CS_PROGRAMMING
+      "psyarxiv_osf", "ssoar_oai", "clinicaltrials_gov" -> matched += HomeCategoryId.PSYCHOLOGY
+      "engrxiv_osf", "enp_ds7", "ets_mtl_oai", "georgia_tech_ds7", "intechopen_oai" -> matched += HomeCategoryId.ENGINEERING_TECH
+      "cern_cds", "nasa_ntrs", "cern_cds_oai", "hal_physics", "gh_physics_guide", "philsci_oai" -> matched += HomeCategoryId.PHYSICS
+      "philpapers_oai" -> matched += HomeCategoryId.PHILOSOPHY
       "alquran_cloud",
       "hadith_api",
       "islamhouse_api",
@@ -324,18 +374,23 @@ object HomeCategoryClassifier {
       "hadeethenc_api",
       "turath_classical",
       "quran_com_v4",
+      "quran_gading",
+      "quran_tafseer_api",
       -> matched += HomeCategoryId.ISLAMIC_STUDIES
     }
 
     val isAcademic =
       book.providerId in academicProviderIds ||
         precompiledAcademicTerms.any { normHaystack.contains(it) } ||
-        ((book.downloadCount ?: 0) > 0 && matched.any { it in academicTopicIds })
+        (book.hasAnyPopularityMetric && matched.any { it in academicTopicIds })
 
-    return BookClassification(
-      matchedTopics = matched,
-      isAcademicPopular = isAcademic,
-    )
+    val result =
+      BookClassification(
+        matchedTopics = matched,
+        isAcademicPopular = isAcademic,
+      )
+    classificationCache[cacheKey] = result
+    return result
   }
 
   private val islamicSubcategoryKeywords: Map<IslamicSubcategory, List<String>> =

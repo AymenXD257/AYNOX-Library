@@ -20,6 +20,168 @@ enum class AppLanguage(val code: String, val nativeLabel: String, val isRtl: Boo
   FRENCH("fr", "Français", false),
 }
 
+data class AynoxFormatStrings(
+  val removeDownloadLabel: String,
+  val removeDownloadDialogTitle: String,
+  val removeDownloadDialogMessage: String,
+  val deleteEntireBookLabel: String,
+  val manageDownloadedFormatsLabel: String,
+  val downloadedFormatsTitle: String,
+  val formatStatusDownloaded: String,
+  val formatStatusAvailableOnline: String,
+  val formatStatusDownloading: String,
+  val formatStatusPaused: String,
+  val formatStatusFailed: String,
+  val formatStatusQueued: String,
+  val formatStatusMissingFile: String,
+  val formatStatusOpenInReader: String,
+  val openFormatLabel: String,
+  val reDownloadFormatLabel: String,
+  val formatRemovedMsgFormat: String,
+  val formatBlockedInReaderMsgFormat: String,
+  val noDownloadedFormatsHint: String,
+  val activeQueuedCountFormat: String,
+  val otherFormatsAndDataPreservedNote: String,
+)
+
+private val EnglishFormatStrings =
+  AynoxFormatStrings(
+    removeDownloadLabel = "Remove Download",
+    removeDownloadDialogTitle = "Remove %s download?",
+    removeDownloadDialogMessage = "Remove the local %1\$s file (%2\$s) for \"%3\$s\"? Other downloaded formats, online catalog metadata, bookmarks, highlights, and reading progress stay safe, and you can re-download %1\$s anytime.",
+    deleteEntireBookLabel = "Delete Book Entirely",
+    manageDownloadedFormatsLabel = "Manage Downloaded Formats",
+    downloadedFormatsTitle = "Downloaded Formats",
+    formatStatusDownloaded = "Downloaded",
+    formatStatusAvailableOnline = "Available Online",
+    formatStatusDownloading = "Downloading…",
+    formatStatusPaused = "Paused",
+    formatStatusFailed = "Failed",
+    formatStatusQueued = "Queued",
+    formatStatusMissingFile = "Missing File",
+    formatStatusOpenInReader = "Open in Reader",
+    openFormatLabel = "Open %s",
+    reDownloadFormatLabel = "Re-download %s",
+    formatRemovedMsgFormat = "Removed %s download.",
+    formatBlockedInReaderMsgFormat = "Close %s in the reader before removing its download.",
+    noDownloadedFormatsHint = "No local format files downloaded for this book yet.",
+    activeQueuedCountFormat = "%d transfers • %d files",
+    otherFormatsAndDataPreservedNote = "Removing a format only deletes its local file; bookmarks, highlights, collections, and other formats stay intact.",
+  )
+
+private val ArabicFormatStrings =
+  AynoxFormatStrings(
+    removeDownloadLabel = "إزالة التنزيل",
+    removeDownloadDialogTitle = "إزالة تنزيل %s؟",
+    removeDownloadDialogMessage = "هل تريد إزالة ملف %1\$s المحلي (%2\$s) لكتاب «%3\$s»؟ ستبقى الصيغ الأخرى المحمّلة وبيانات الفهرس والعلامات المرجعية والتظليلات وتقدم القراءة محفوظة، ويمكنك إعادة تنزيل %1\$s في أي وقت.",
+    deleteEntireBookLabel = "حذف الكتاب بالكامل",
+    manageDownloadedFormatsLabel = "إدارة الصيغ المحمّلة",
+    downloadedFormatsTitle = "الصيغ المحمّلة",
+    formatStatusDownloaded = "تم التنزيل",
+    formatStatusAvailableOnline = "متاح للتنزيل",
+    formatStatusDownloading = "جارٍ التنزيل…",
+    formatStatusPaused = "متوقف مؤقتاً",
+    formatStatusFailed = "فشل",
+    formatStatusQueued = "في الانتظار",
+    formatStatusMissingFile = "الملف مفقود",
+    formatStatusOpenInReader = "مفتوح في القارئ",
+    openFormatLabel = "فتح %s",
+    reDownloadFormatLabel = "إعادة تنزيل %s",
+    formatRemovedMsgFormat = "تمت إزالة تنزيل %s.",
+    formatBlockedInReaderMsgFormat = "أغلق صيغة %s في القارئ قبل إزالة تنزيلها.",
+    noDownloadedFormatsHint = "لا توجد ملفات صيغ محمّلة لهذا الكتاب حالياً.",
+    activeQueuedCountFormat = "%d عمليات نقل • %d ملفات",
+    otherFormatsAndDataPreservedNote = "ملاحظة: إزالة الصيغة تحذف ملفها المحلي فقط؛ وتبقى العلامات والتظليلات والمجموعات والصيغ الأخرى سليمة.",
+  )
+
+private val FrenchFormatStrings =
+  AynoxFormatStrings(
+    removeDownloadLabel = "Supprimer le téléchargement",
+    removeDownloadDialogTitle = "Supprimer le téléchargement %s ?",
+    removeDownloadDialogMessage = "Supprimer le fichier local %1\$s (%2\$s) pour « %3\$s » ? Les autres formats téléchargés, la fiche du catalogue, vos signets, surlignages et votre progression restent intacts, et vous pourrez retélécharger %1\$s à tout moment.",
+    deleteEntireBookLabel = "Supprimer le livre entier",
+    manageDownloadedFormatsLabel = "Gérer les formats téléchargés",
+    downloadedFormatsTitle = "Formats téléchargés",
+    formatStatusDownloaded = "Téléchargé",
+    formatStatusAvailableOnline = "Disponible en ligne",
+    formatStatusDownloading = "Téléchargement…",
+    formatStatusPaused = "En pause",
+    formatStatusFailed = "Échec",
+    formatStatusQueued = "En attente",
+    formatStatusMissingFile = "Fichier manquant",
+    formatStatusOpenInReader = "Ouvert dans le lecteur",
+    openFormatLabel = "Ouvrir %s",
+    reDownloadFormatLabel = "Retélécharger %s",
+    formatRemovedMsgFormat = "Téléchargement %s supprimé.",
+    formatBlockedInReaderMsgFormat = "Fermez le format %s dans le lecteur avant de le supprimer.",
+    noDownloadedFormatsHint = "Aucun format téléchargé localement pour ce livre.",
+    activeQueuedCountFormat = "%d transferts • %d fichiers",
+    otherFormatsAndDataPreservedNote = "Supprimer un format efface uniquement son fichier local ; signets, surlignages, collections et autres formats restent intacts.",
+  )
+
+data class AynoxPersonalizationStrings(
+  val becauseYouReadFormat: String,
+  val popularInInterestsTitle: String,
+  val popularInInterestsTopicFormat: String,
+  val discoverSomethingNewTitle: String,
+  val exploreOtherCategoriesTitle: String,
+  val notInterestedLabel: String,
+  val reasonMatchesTopicFormat: String,
+  val reasonByFavoriteAuthorFormat: String,
+  val reasonRecentSearch: String,
+  val reasonLanguagePick: String,
+  val reasonDiscoveryGem: String,
+  val matchBadgeFormat: String,
+)
+
+private val EnglishPersonalizationStrings =
+  AynoxPersonalizationStrings(
+    becauseYouReadFormat = "Because you read \"%s\"",
+    popularInInterestsTitle = "Popular in Your Interests",
+    popularInInterestsTopicFormat = "Popular in %s",
+    discoverSomethingNewTitle = "Discover Something New",
+    exploreOtherCategoriesTitle = "Explore Other Categories",
+    notInterestedLabel = "Not interested",
+    reasonMatchesTopicFormat = "Matches %s",
+    reasonByFavoriteAuthorFormat = "By %s",
+    reasonRecentSearch = "Related to your recent search",
+    reasonLanguagePick = "Top read in your language",
+    reasonDiscoveryGem = "Fresh gem • %s",
+    matchBadgeFormat = "%d%% Match",
+  )
+
+private val ArabicPersonalizationStrings =
+  AynoxPersonalizationStrings(
+    becauseYouReadFormat = "لأنك قرأت «%s»",
+    popularInInterestsTitle = "شائع في اهتماماتك",
+    popularInInterestsTopicFormat = "شائع في %s",
+    discoverSomethingNewTitle = "اكتشف شيئاً جديداً",
+    exploreOtherCategoriesTitle = "استكشف تصنيفات أخرى",
+    notInterestedLabel = "غير مهتم",
+    reasonMatchesTopicFormat = "يطابق اهتمامك بـ %s",
+    reasonByFavoriteAuthorFormat = "من مؤلفات %s",
+    reasonRecentSearch = "مرتبط ببحثك الأخير",
+    reasonLanguagePick = "مختار بلغتك المفضلة",
+    reasonDiscoveryGem = "اكتشاف مميز • %s",
+    matchBadgeFormat = "توافق %d%%",
+  )
+
+private val FrenchPersonalizationStrings =
+  AynoxPersonalizationStrings(
+    becauseYouReadFormat = "Parce que vous avez lu « %s »",
+    popularInInterestsTitle = "Populaire dans vos intérêts",
+    popularInInterestsTopicFormat = "Populaire en %s",
+    discoverSomethingNewTitle = "Découvrir de nouveaux horizons",
+    exploreOtherCategoriesTitle = "Explorer d'autres catégories",
+    notInterestedLabel = "Pas intéressé",
+    reasonMatchesTopicFormat = "Correspond à %s",
+    reasonByFavoriteAuthorFormat = "Par %s",
+    reasonRecentSearch = "Lié à votre recherche récente",
+    reasonLanguagePick = "Sélection dans votre langue",
+    reasonDiscoveryGem = "Pépite à découvrir • %s",
+    matchBadgeFormat = "%d%% pertinent",
+  )
+
 data class AynoxExtraStrings(
   val sourceFormat: String,
   val alsoIndexedOnFormat: String,
@@ -212,6 +374,64 @@ data class AynoxExtraStrings(
   val pdfPanDownDesc: String,
   val pdfPanLeftDesc: String,
   val pdfPanRightDesc: String,
+  val availableBooksCountFormat: String,
+  // Islamic Content Filtering & Restricted Books
+  val islamicFilterSectionTitle: String,
+  val islamicFilterPrivacySubtitle: String,
+  val islamicFilterModeLabel: String,
+  val islamicFilterModeShowAll: String,
+  val islamicFilterModeMarkRestricted: String,
+  val islamicFilterModeHideRestricted: String,
+  val islamicFilterCategoriesTitle: String,
+  val restrictedCatAtheismAdvocacy: String,
+  val restrictedCatAntiReligiousPropaganda: String,
+  val restrictedCatRejectionOfBeliefs: String,
+  val customRestrictedTopicsTitle: String,
+  val customRestrictedTopicsHint: String,
+  val addTopicLabel: String,
+  val restrictedBadgeLabel: String,
+  val hiddenBooksBannerFormat: String,
+  val reviewFilteredBooksLabel: String,
+  val reviewFilteredBooksTitle: String,
+  val reviewFilteredBooksEmpty: String,
+  val allowThisBookLabel: String,
+  val bookOverriddenAllowedLabel: String,
+  val removeOverrideLabel: String,
+  val clearOverridesLabel: String,
+  val restoreFilterDefaultsLabel: String,
+  val filterDefaultsRestoredMsg: String,
+  val classificationReasonFormat: String,
+  val matchedCustomTopicFormat: String,
+  val safeDeleteBookTitle: String,
+  val safeDeleteBookMessageFormat: String,
+  val deleteOfflineBookLabel: String,
+  val classificationNeutralAcademicNote: String,
+  val classificationReligiousRefutationNote: String,
+  // Popularity Metrics & Search Sorting
+  val sortingTitle: String,
+  val sortedByFormat: String,
+  val sortMostRelevant: String,
+  val sortMostLiked: String,
+  val sortMostViewed: String,
+  val sortMostDownloaded: String,
+  val sortHighestRated: String,
+  val sortMostCited: String,
+  val sortNewestFirst: String,
+  val sortMostPopular: String,
+  val sortTitleAsc: String,
+  val sortAuthorAsc: String,
+  val sortOldestFirst: String,
+  val popularityStatsLabel: String,
+  val popularityMetricsUnavailable: String,
+  val likesLabel: String,
+  val viewsLabel: String,
+  val downloadsStatLabel: String,
+  val ratingLabel: String,
+  val citationsReadsLabel: String,
+  val starsLabel: String,
+  val readingLogAddsLabel: String,
+  val wantToReadAddsLabel: String,
+  val editionsLabel: String,
 )
 
 data class AynoxStrings(
@@ -587,6 +807,142 @@ data class AynoxStrings(
   val pdfPanDownDesc: String get() = extra.pdfPanDownDesc
   val pdfPanLeftDesc: String get() = extra.pdfPanLeftDesc
   val pdfPanRightDesc: String get() = extra.pdfPanRightDesc
+  val islamicFilterSectionTitle: String get() = extra.islamicFilterSectionTitle
+  val islamicFilterPrivacySubtitle: String get() = extra.islamicFilterPrivacySubtitle
+  val islamicFilterModeLabel: String get() = extra.islamicFilterModeLabel
+  val islamicFilterModeShowAll: String get() = extra.islamicFilterModeShowAll
+  val islamicFilterModeMarkRestricted: String get() = extra.islamicFilterModeMarkRestricted
+  val islamicFilterModeHideRestricted: String get() = extra.islamicFilterModeHideRestricted
+  val islamicFilterCategoriesTitle: String get() = extra.islamicFilterCategoriesTitle
+  val restrictedCatAtheismAdvocacy: String get() = extra.restrictedCatAtheismAdvocacy
+  val restrictedCatAntiReligiousPropaganda: String get() = extra.restrictedCatAntiReligiousPropaganda
+  val restrictedCatRejectionOfBeliefs: String get() = extra.restrictedCatRejectionOfBeliefs
+  val customRestrictedTopicsTitle: String get() = extra.customRestrictedTopicsTitle
+  val customRestrictedTopicsHint: String get() = extra.customRestrictedTopicsHint
+  val addTopicLabel: String get() = extra.addTopicLabel
+  val restrictedBadgeLabel: String get() = extra.restrictedBadgeLabel
+  val hiddenBooksBannerFormat: String get() = extra.hiddenBooksBannerFormat
+  val reviewFilteredBooksLabel: String get() = extra.reviewFilteredBooksLabel
+  val reviewFilteredBooksTitle: String get() = extra.reviewFilteredBooksTitle
+  val reviewFilteredBooksEmpty: String get() = extra.reviewFilteredBooksEmpty
+  val allowThisBookLabel: String get() = extra.allowThisBookLabel
+  val bookOverriddenAllowedLabel: String get() = extra.bookOverriddenAllowedLabel
+  val removeOverrideLabel: String get() = extra.removeOverrideLabel
+  val clearOverridesLabel: String get() = extra.clearOverridesLabel
+  val restoreFilterDefaultsLabel: String get() = extra.restoreFilterDefaultsLabel
+  val filterDefaultsRestoredMsg: String get() = extra.filterDefaultsRestoredMsg
+  val classificationReasonFormat: String get() = extra.classificationReasonFormat
+  val matchedCustomTopicFormat: String get() = extra.matchedCustomTopicFormat
+  val safeDeleteBookTitle: String get() = extra.safeDeleteBookTitle
+  val safeDeleteBookMessageFormat: String get() = extra.safeDeleteBookMessageFormat
+  val deleteOfflineBookLabel: String get() = extra.deleteOfflineBookLabel
+  val classificationNeutralAcademicNote: String get() = extra.classificationNeutralAcademicNote
+  val classificationReligiousRefutationNote: String get() = extra.classificationReligiousRefutationNote
+  val sortingTitle: String get() = extra.sortingTitle
+  val sortedByFormat: String get() = extra.sortedByFormat
+  val sortMostRelevant: String get() = extra.sortMostRelevant
+  val sortMostLiked: String get() = extra.sortMostLiked
+  val sortMostViewed: String get() = extra.sortMostViewed
+  val sortMostDownloaded: String get() = extra.sortMostDownloaded
+  val sortHighestRated: String get() = extra.sortHighestRated
+  val sortMostCited: String get() = extra.sortMostCited
+  val sortNewestFirst: String get() = extra.sortNewestFirst
+  val sortMostPopular: String get() = extra.sortMostPopular
+  val sortTitleAsc: String get() = extra.sortTitleAsc
+  val sortAuthorAsc: String get() = extra.sortAuthorAsc
+  val sortOldestFirst: String get() = extra.sortOldestFirst
+  val popularityStatsLabel: String get() = extra.popularityStatsLabel
+  val popularityMetricsUnavailable: String get() = extra.popularityMetricsUnavailable
+  val likesLabel: String get() = extra.likesLabel
+  val viewsLabel: String get() = extra.viewsLabel
+  val downloadsStatLabel: String get() = extra.downloadsStatLabel
+  val ratingLabel: String get() = extra.ratingLabel
+  val citationsReadsLabel: String get() = extra.citationsReadsLabel
+  val starsLabel: String get() = extra.starsLabel
+  val readingLogAddsLabel: String get() = extra.readingLogAddsLabel
+  val wantToReadAddsLabel: String get() = extra.wantToReadAddsLabel
+  val editionsLabel: String get() = extra.editionsLabel
+
+  private val personalizationStrings: AynoxPersonalizationStrings
+    get() =
+      when (inferredLanguage()) {
+        AppLanguage.ARABIC -> ArabicPersonalizationStrings
+        AppLanguage.FRENCH -> FrenchPersonalizationStrings
+        AppLanguage.ENGLISH -> EnglishPersonalizationStrings
+      }
+
+  val becauseYouReadFormat: String get() = personalizationStrings.becauseYouReadFormat
+  val popularInInterestsTitle: String get() = personalizationStrings.popularInInterestsTitle
+  val popularInInterestsTopicFormat: String get() = personalizationStrings.popularInInterestsTopicFormat
+  val discoverSomethingNewTitle: String get() = personalizationStrings.discoverSomethingNewTitle
+  val exploreOtherCategoriesTitle: String get() = personalizationStrings.exploreOtherCategoriesTitle
+  val notInterestedLabel: String get() = personalizationStrings.notInterestedLabel
+  val reasonMatchesTopicFormat: String get() = personalizationStrings.reasonMatchesTopicFormat
+  val reasonByFavoriteAuthorFormat: String get() = personalizationStrings.reasonByFavoriteAuthorFormat
+  val reasonRecentSearch: String get() = personalizationStrings.reasonRecentSearch
+  val reasonLanguagePick: String get() = personalizationStrings.reasonLanguagePick
+  val reasonDiscoveryGem: String get() = personalizationStrings.reasonDiscoveryGem
+  val matchBadgeFormat: String get() = personalizationStrings.matchBadgeFormat
+
+  private val formatStrings: AynoxFormatStrings
+    get() =
+      when (inferredLanguage()) {
+        AppLanguage.ARABIC -> ArabicFormatStrings
+        AppLanguage.FRENCH -> FrenchFormatStrings
+        AppLanguage.ENGLISH -> EnglishFormatStrings
+      }
+
+  val removeDownloadLabel: String get() = formatStrings.removeDownloadLabel
+  val removeDownloadDialogTitle: String get() = formatStrings.removeDownloadDialogTitle
+  val removeDownloadDialogMessage: String get() = formatStrings.removeDownloadDialogMessage
+  val deleteEntireBookLabel: String get() = formatStrings.deleteEntireBookLabel
+  val manageDownloadedFormatsLabel: String get() = formatStrings.manageDownloadedFormatsLabel
+  val downloadedFormatsTitle: String get() = formatStrings.downloadedFormatsTitle
+  val formatStatusDownloaded: String get() = formatStrings.formatStatusDownloaded
+  val formatStatusAvailableOnline: String get() = formatStrings.formatStatusAvailableOnline
+  val formatStatusDownloading: String get() = formatStrings.formatStatusDownloading
+  val formatStatusPaused: String get() = formatStrings.formatStatusPaused
+  val formatStatusFailed: String get() = formatStrings.formatStatusFailed
+  val formatStatusQueued: String get() = formatStrings.formatStatusQueued
+  val formatStatusMissingFile: String get() = formatStrings.formatStatusMissingFile
+  val formatStatusOpenInReader: String get() = formatStrings.formatStatusOpenInReader
+  val openFormatLabel: String get() = formatStrings.openFormatLabel
+  val reDownloadFormatLabel: String get() = formatStrings.reDownloadFormatLabel
+  val formatRemovedMsgFormat: String get() = formatStrings.formatRemovedMsgFormat
+  val formatBlockedInReaderMsgFormat: String get() = formatStrings.formatBlockedInReaderMsgFormat
+  val noDownloadedFormatsHint: String get() = formatStrings.noDownloadedFormatsHint
+  val activeQueuedCountFormat: String get() = formatStrings.activeQueuedCountFormat
+  val otherFormatsAndDataPreservedNote: String get() = formatStrings.otherFormatsAndDataPreservedNote
+
+  fun sortOptionLabel(option: com.example.core.model.SortOption): String =
+    when (option) {
+      com.example.core.model.SortOption.RELEVANCE -> sortMostRelevant
+      com.example.core.model.SortOption.MOST_LIKED -> sortMostLiked
+      com.example.core.model.SortOption.MOST_VIEWED -> sortMostViewed
+      com.example.core.model.SortOption.MOST_DOWNLOADED -> sortMostDownloaded
+      com.example.core.model.SortOption.HIGHEST_RATED -> sortHighestRated
+      com.example.core.model.SortOption.MOST_CITED -> sortMostCited
+      com.example.core.model.SortOption.DATE_DESC -> sortNewestFirst
+      com.example.core.model.SortOption.POPULARITY -> sortMostPopular
+      com.example.core.model.SortOption.TITLE_ASC -> sortTitleAsc
+      com.example.core.model.SortOption.AUTHOR_ASC -> sortAuthorAsc
+      com.example.core.model.SortOption.DATE_ASC -> sortOldestFirst
+    }
+
+  fun restrictedCategoryLabel(cat: com.example.core.filter.RestrictedContentCategory): String =
+    when (cat) {
+      com.example.core.filter.RestrictedContentCategory.ATHEISM_ADVOCACY -> restrictedCatAtheismAdvocacy
+      com.example.core.filter.RestrictedContentCategory.ANTI_RELIGIOUS_PROPAGANDA -> restrictedCatAntiReligiousPropaganda
+      com.example.core.filter.RestrictedContentCategory.REJECTION_OF_RELIGIOUS_BELIEFS -> restrictedCatRejectionOfBeliefs
+    }
+
+  fun islamicFilterModeLabelFor(mode: com.example.core.filter.IslamicFilterMode): String =
+    when (mode) {
+      com.example.core.filter.IslamicFilterMode.SHOW_ALL -> islamicFilterModeShowAll
+      com.example.core.filter.IslamicFilterMode.MARK_RESTRICTED -> islamicFilterModeMarkRestricted
+      com.example.core.filter.IslamicFilterMode.HIDE_RESTRICTED -> islamicFilterModeHideRestricted
+    }
+
   fun categoryLabel(cat: BookCategory, lang: AppLanguage): String =
     when (lang) {
       AppLanguage.ARABIC -> cat.labelAr
@@ -1240,6 +1596,62 @@ val EnglishStrings =
         pdfPanDownDesc = "Pan down",
         pdfPanLeftDesc = "Pan left",
         pdfPanRightDesc = "Pan right",
+        availableBooksCountFormat = "%d books",
+        islamicFilterSectionTitle = "Islamic Content Filter",
+        islamicFilterPrivacySubtitle = "Stored locally on your device only. Never uploaded or shared.",
+        islamicFilterModeLabel = "Filter Mode",
+        islamicFilterModeShowAll = "Show All",
+        islamicFilterModeMarkRestricted = "Mark Restricted",
+        islamicFilterModeHideRestricted = "Hide Restricted",
+        islamicFilterCategoriesTitle = "Restricted Content Categories",
+        restrictedCatAtheismAdvocacy = "Atheism advocacy",
+        restrictedCatAntiReligiousPropaganda = "Anti-religious propaganda",
+        restrictedCatRejectionOfBeliefs = "Rejection of religious beliefs",
+        customRestrictedTopicsTitle = "Custom Restricted Topics",
+        customRestrictedTopicsHint = "Add keyword or topic…",
+        addTopicLabel = "Add",
+        restrictedBadgeLabel = "Restricted / ممنوع",
+        hiddenBooksBannerFormat = "%d book(s) hidden by Islamic Content Filter",
+        reviewFilteredBooksLabel = "Review Filtered Books",
+        reviewFilteredBooksTitle = "Filtered Books Review",
+        reviewFilteredBooksEmpty = "No flagged or hidden books in current view.",
+        allowThisBookLabel = "Allow This Book",
+        bookOverriddenAllowedLabel = "Allowed (Override)",
+        removeOverrideLabel = "Re-apply Filter",
+        clearOverridesLabel = "Clear Overrides",
+        restoreFilterDefaultsLabel = "Restore Defaults",
+        filterDefaultsRestoredMsg = "Restored default Islamic Content Filter settings.",
+        classificationReasonFormat = "Flagged for: %s",
+        matchedCustomTopicFormat = "Custom topic: %s",
+        safeDeleteBookTitle = "Delete Offline Book?",
+        safeDeleteBookMessageFormat = "Remove '%s' from device storage? Your reading sessions, bookmarks, and shared files remain intact.",
+        deleteOfflineBookLabel = "Delete Book",
+        classificationNeutralAcademicNote = "Neutral academic research — kept accessible.",
+        classificationReligiousRefutationNote = "Religious discussion / refutation — kept accessible.",
+        sortingTitle = "Sorting",
+        sortedByFormat = "Sorted by %s",
+        sortMostRelevant = "Most Relevant",
+        sortMostLiked = "Most Liked",
+        sortMostViewed = "Most Viewed",
+        sortMostDownloaded = "Most Downloaded",
+        sortHighestRated = "Highest Rated",
+        sortMostCited = "Most Cited",
+        sortNewestFirst = "Newest First",
+        sortMostPopular = "Most Popular",
+        sortTitleAsc = "Title A–Z",
+        sortAuthorAsc = "Author A–Z",
+        sortOldestFirst = "Oldest First",
+        popularityStatsLabel = "Popularity & Reader Metrics",
+        popularityMetricsUnavailable = "Popularity metrics unavailable for this source",
+        likesLabel = "Likes",
+        viewsLabel = "Views",
+        downloadsStatLabel = "Downloads",
+        ratingLabel = "Rating",
+        citationsReadsLabel = "Citations",
+        starsLabel = "Stars",
+        readingLogAddsLabel = "Reading Log Adds",
+        wantToReadAddsLabel = "Want-to-Read Adds",
+        editionsLabel = "Editions",
       ),
   )
 
@@ -1612,6 +2024,62 @@ val ArabicStrings =
         pdfPanDownDesc = "تحريك لأسفل",
         pdfPanLeftDesc = "تحريك لليسار",
         pdfPanRightDesc = "تحريك لليمين",
+        availableBooksCountFormat = "%d كتاب",
+        islamicFilterSectionTitle = "تصفية المحتوى الإسلامي",
+        islamicFilterPrivacySubtitle = "تُحفظ الإعدادات محلياً على جهازك فقط ولا تُرفع للسحابة أبداً.",
+        islamicFilterModeLabel = "وضع التصفية",
+        islamicFilterModeShowAll = "عرض الكل",
+        islamicFilterModeMarkRestricted = "وسم المحظور",
+        islamicFilterModeHideRestricted = "إخفاء المحظور",
+        islamicFilterCategoriesTitle = "فئات المحتوى المقيّد",
+        restrictedCatAtheismAdvocacy = "الترويج للإلحاد",
+        restrictedCatAntiReligiousPropaganda = "الدعاية المعادية للأديان",
+        restrictedCatRejectionOfBeliefs = "رفض المعتقدات الدينية",
+        customRestrictedTopicsTitle = "مواضيع مقيّدة مخصصة",
+        customRestrictedTopicsHint = "أضف كلمة أو موضوعاً…",
+        addTopicLabel = "إضافة",
+        restrictedBadgeLabel = "ممنوع / Restricted",
+        hiddenBooksBannerFormat = "تم إخفاء %d كتاب بواسطة مرشح المحتوى الإسلامي",
+        reviewFilteredBooksLabel = "مراجعة الكتب المصفّاة",
+        reviewFilteredBooksTitle = "مراجعة الكتب المقيّدة",
+        reviewFilteredBooksEmpty = "لا توجد كتب مقيّدة أو مخفية في العرض الحالي.",
+        allowThisBookLabel = "السماح بهذا الكتاب",
+        bookOverriddenAllowedLabel = "مسموح به (تجاوز يدوي)",
+        removeOverrideLabel = "إعادة التصفية",
+        clearOverridesLabel = "مسح التجاوزات",
+        restoreFilterDefaultsLabel = "استعادة الافتراضي",
+        filterDefaultsRestoredMsg = "تمت استعادة الإعدادات الافتراضية لتصفية المحتوى الإسلامي.",
+        classificationReasonFormat = "سبب التصنيف: %s",
+        matchedCustomTopicFormat = "موضوع مخصص: %s",
+        safeDeleteBookTitle = "حذف الكتاب المحمّل؟",
+        safeDeleteBookMessageFormat = "هل تريد حذف «%s» من تخزين الجهاز؟ ستبقى جلسات القراءة والإشارات المرجعية والملفات المشتركة بأمان.",
+        deleteOfflineBookLabel = "حذف الكتاب",
+        classificationNeutralAcademicNote = "دراسة أكاديمية محايدة — يظل متاحاً للقراءة.",
+        classificationReligiousRefutationNote = "نقاش أو رد ديني — يظل متاحاً للقراءة.",
+        sortingTitle = "الترتيب",
+        sortedByFormat = "مرتب حسب %s",
+        sortMostRelevant = "الأكثر صلة",
+        sortMostLiked = "الأكثر إعجاباً",
+        sortMostViewed = "الأكثر مشاهدة",
+        sortMostDownloaded = "الأكثر تحميلاً",
+        sortHighestRated = "الأعلى تقييماً",
+        sortMostCited = "الأكثر استشهاداً",
+        sortNewestFirst = "الأحدث أولاً",
+        sortMostPopular = "الأكثر شعبية",
+        sortTitleAsc = "العنوان أ–ي",
+        sortAuthorAsc = "المؤلف أ–ي",
+        sortOldestFirst = "الأقدم أولاً",
+        popularityStatsLabel = "مؤشرات الشعبية والتفاعل",
+        popularityMetricsUnavailable = "مؤشرات الشعبية غير متوفرة من هذا المصدر",
+        likesLabel = "إعجاب",
+        viewsLabel = "مشاهدة",
+        downloadsStatLabel = "تحميل",
+        ratingLabel = "التقييم",
+        citationsReadsLabel = "الاستشهادات",
+        starsLabel = "النجوم",
+        readingLogAddsLabel = "إضافات سجل القراءة",
+        wantToReadAddsLabel = "إضافات أريد قراءته",
+        editionsLabel = "الطبعات",
       ),
   )
 
@@ -1984,6 +2452,62 @@ val FrenchStrings =
         pdfPanDownDesc = "Déplacer vers le bas",
         pdfPanLeftDesc = "Déplacer vers la gauche",
         pdfPanRightDesc = "Déplacer vers la droite",
+        availableBooksCountFormat = "%d livres",
+        islamicFilterSectionTitle = "Filtre de contenu islamique",
+        islamicFilterPrivacySubtitle = "Stocké uniquement sur votre appareil. Jamais synchronisé dans le cloud.",
+        islamicFilterModeLabel = "Mode de filtrage",
+        islamicFilterModeShowAll = "Tout afficher",
+        islamicFilterModeMarkRestricted = "Marquer restreints",
+        islamicFilterModeHideRestricted = "Masquer restreints",
+        islamicFilterCategoriesTitle = "Catégories de contenu restreint",
+        restrictedCatAtheismAdvocacy = "Promotion de l'athéisme",
+        restrictedCatAntiReligiousPropaganda = "Propagande antireligieuse",
+        restrictedCatRejectionOfBeliefs = "Rejet des croyances religieuses",
+        customRestrictedTopicsTitle = "Sujets restreints personnalisés",
+        customRestrictedTopicsHint = "Ajouter un mot-clé ou sujet…",
+        addTopicLabel = "Ajouter",
+        restrictedBadgeLabel = "Restreint / ممنوع",
+        hiddenBooksBannerFormat = "%d livre(s) masqué(s) par le filtre islamique",
+        reviewFilteredBooksLabel = "Examiner les livres filtrés",
+        reviewFilteredBooksTitle = "Révision des livres filtrés",
+        reviewFilteredBooksEmpty = "Aucun livre signalé ou masqué dans cette vue.",
+        allowThisBookLabel = "Autoriser ce livre",
+        bookOverriddenAllowedLabel = "Autorisé (Exception)",
+        removeOverrideLabel = "Réappliquer le filtre",
+        clearOverridesLabel = "Effacer les exceptions",
+        restoreFilterDefaultsLabel = "Rétablir par défaut",
+        filterDefaultsRestoredMsg = "Paramètres par défaut du filtre islamique rétablis.",
+        classificationReasonFormat = "Signalé pour : %s",
+        matchedCustomTopicFormat = "Sujet personnalisé : %s",
+        safeDeleteBookTitle = "Supprimer le livre hors ligne ?",
+        safeDeleteBookMessageFormat = "Supprimer « %s » du stockage ? Vos sessions de lecture, signets et fichiers partagés sont préservés.",
+        deleteOfflineBookLabel = "Supprimer le livre",
+        classificationNeutralAcademicNote = "Recherche académique neutre — conservé accessible.",
+        classificationReligiousRefutationNote = "Discussion ou réfutation religieuse — conservé accessible.",
+        sortingTitle = "Tri",
+        sortedByFormat = "Trié par %s",
+        sortMostRelevant = "Plus pertinents",
+        sortMostLiked = "Plus aimés",
+        sortMostViewed = "Plus vus",
+        sortMostDownloaded = "Plus téléchargés",
+        sortHighestRated = "Mieux notés",
+        sortMostCited = "Plus cités",
+        sortNewestFirst = "Plus récents",
+        sortMostPopular = "Plus populaires",
+        sortTitleAsc = "Titre A–Z",
+        sortAuthorAsc = "Auteur A–Z",
+        sortOldestFirst = "Plus anciens",
+        popularityStatsLabel = "Indicateurs de popularité",
+        popularityMetricsUnavailable = "Statistiques de popularité indisponibles pour cette source",
+        likesLabel = "J'aime",
+        viewsLabel = "Vues",
+        downloadsStatLabel = "Téléchargements",
+        ratingLabel = "Note",
+        citationsReadsLabel = "Citations",
+        starsLabel = "Étoiles",
+        readingLogAddsLabel = "Ajouts au journal de lecture",
+        wantToReadAddsLabel = "Ajouts « À lire »",
+        editionsLabel = "Éditions",
       ),
   )
 

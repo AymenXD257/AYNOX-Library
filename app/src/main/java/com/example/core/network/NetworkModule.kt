@@ -5,6 +5,7 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.os.Build
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
 import java.io.File
@@ -13,17 +14,20 @@ import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLHandshakeException
+import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import okhttp3.Cache
+import okhttp3.Call
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.Response
-import okhttp3.logging.HttpLoggingInterceptor
 
 sealed class NetworkFailure(
   val userMessage: String,
@@ -78,38 +82,96 @@ class RetryBackoffInterceptor(
     var lastException: IOException? = null
 
     while (attempt <= maxRetries) {
+      if (chain.call().isCanceled()) {
+        throw IOException("Canceled")
+      }
+      var response: Response? = null
       try {
-        val response = chain.proceed(request)
+        response = chain.proceed(request)
+        if (chain.call().isCanceled()) {
+          response.close()
+          throw IOException("Canceled")
+        }
         val retryableCode = response.code == 429 || response.code == 502 || response.code == 503 || response.code == 504
         if (!retryableCode || attempt == maxRetries) {
-          return response
+          val toReturn = response
+          response = null
+          return toReturn
         }
         val retryAfterSeconds = response.header("Retry-After")?.toLongOrNull()
         response.close()
+        response = null
         val sleepMs = if (retryAfterSeconds != null && retryAfterSeconds in 1..10) {
           retryAfterSeconds * 1000L
         } else {
           delayMs
         }
-        Thread.sleep(sleepMs)
+        try {
+          sleepCheckingCancel(chain.call(), sleepMs)
+        } catch (_: InterruptedException) {
+          Thread.currentThread().interrupt()
+          throw IOException("Canceled")
+        }
         delayMs *= 2
         attempt++
       } catch (e: IOException) {
+        response?.close()
         lastException = e
-        if (attempt == maxRetries || e is SSLHandshakeException) {
+        if (chain.call().isCanceled() || attempt == maxRetries || e is SSLHandshakeException) {
           throw e
         }
         try {
-          Thread.sleep(delayMs)
+          sleepCheckingCancel(chain.call(), delayMs)
         } catch (_: InterruptedException) {
           Thread.currentThread().interrupt()
           throw e
         }
         delayMs *= 2
         attempt++
+      } catch (t: Throwable) {
+        response?.close()
+        throw t
       }
     }
     throw lastException ?: IOException("Request failed after $maxRetries retries")
+  }
+
+  private fun sleepCheckingCancel(call: Call, totalMs: Long) {
+    var remaining = totalMs
+    while (remaining > 0L) {
+      if (call.isCanceled()) {
+        throw IOException("Canceled")
+      }
+      val slice = minOf(50L, remaining)
+      Thread.sleep(slice)
+      remaining -= slice
+    }
+    if (call.isCanceled()) {
+      throw IOException("Canceled")
+    }
+  }
+}
+
+/**
+ * Executes an OkHttp [Call] while binding cancellation of the enclosing coroutine [Job]
+ * directly to [Call.cancel] and always closing [Response] / [okhttp3.ResponseBody] on exit.
+ */
+suspend inline fun <T> Call.executeCancellable(crossinline block: (Response) -> T): T {
+  coroutineContext.ensureActive()
+  val job = coroutineContext[Job]
+  val cancelHandle =
+    job?.invokeOnCompletion { cause ->
+      if (cause != null) {
+        cancel()
+      }
+    }
+  return try {
+    execute().use { response ->
+      coroutineContext.ensureActive()
+      block(response)
+    }
+  } finally {
+    cancelHandle?.dispose()
   }
 }
 
@@ -178,11 +240,6 @@ object NetworkModule {
         maxRequestsPerHost = 6
       }
 
-    val logging =
-      HttpLoggingInterceptor().apply {
-        level = HttpLoggingInterceptor.Level.NONE
-      }
-
     return OkHttpClient.Builder()
       .dispatcher(dispatcher)
       .connectTimeout(connectTimeoutSeconds, TimeUnit.SECONDS)
@@ -199,7 +256,6 @@ object NetworkModule {
       .retryOnConnectionFailure(true)
       .addInterceptor(userAgentInterceptor)
       .addInterceptor(RetryBackoffInterceptor(maxRetries = 1, initialDelayMs = 200L))
-      .addInterceptor(logging)
       .build()
   }
 
@@ -240,6 +296,99 @@ object NetworkModule {
       .retryOnConnectionFailure(true)
       .addInterceptor(headerInterceptor)
       .addInterceptor(RetryBackoffInterceptor(maxRetries = 3, initialDelayMs = 450L))
+      .build()
+  }
+
+  /**
+   * Dedicated fast image client for Coil cover thumbnails.
+   * Uses short timeouts, bounded concurrency (16 total / 4 per host), one bounded retry for
+   * transient 429/5xx/IO failures (never 404 or TLS errors), and host-scoped OPDS auth that
+   * strips Authorization on any cross-host redirect.
+   */
+  fun createImageOkHttpClient(
+    connectTimeoutSeconds: Long = 8L,
+    readTimeoutSeconds: Long = 10L,
+    writeTimeoutSeconds: Long = 10L,
+    opdsConfigProvider: () -> com.example.data.local.OpdsServerConfig? = { null },
+  ): OkHttpClient {
+    val imageHeaderInterceptor = Interceptor { chain ->
+      val original = chain.request()
+      val builder = original.newBuilder()
+      if (original.header("User-Agent") == null) {
+        builder.header(
+          "User-Agent",
+          "Mozilla/5.0 (Linux; Android 15; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) AYNOX-Library/1.0",
+        )
+      }
+      if (original.header("Accept") == null) {
+        val acceptHeader =
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            "image/avif,image/webp,image/png,image/jpeg,image/svg+xml,image/*;q=0.8"
+          } else {
+            "image/webp,image/png,image/jpeg,image/svg+xml,image/*;q=0.8"
+          }
+        builder.header("Accept", acceptHeader)
+      }
+      val response = chain.proceed(builder.build())
+      if (response.isSuccessful) {
+        val contentType = response.header("Content-Type")?.substringBefore(';')?.trim()?.lowercase().orEmpty()
+        if (
+          contentType == "text/html" ||
+          contentType == "application/xhtml+xml" ||
+          contentType == "application/json"
+        ) {
+          response.close()
+          throw IOException("Rejected non-image payload Content-Type: $contentType")
+        }
+      }
+      response
+    }
+
+    val opdsImageAuthNetworkInterceptor = Interceptor { chain ->
+      val req = chain.request()
+      val url = req.url
+      val cfg = opdsConfigProvider()?.takeIf { it.isEnabled && it.catalogUrl.isNotBlank() }
+      val configuredUrl = cfg?.catalogUrl?.trim()?.toHttpUrlOrNull()
+      val hasCredentials = cfg != null && (cfg.bearerToken.isNotBlank() || cfg.username.isNotBlank())
+      val isAllowedScheme = url.isHttps || CoverUrlHelper.isLoopbackHost(url.host)
+      val matchesConfiguredHost =
+        configuredUrl != null &&
+          url.host.equals(configuredUrl.host, ignoreCase = true) &&
+          url.port == configuredUrl.port &&
+          url.scheme.equals(configuredUrl.scheme, ignoreCase = true)
+
+      val builder = req.newBuilder()
+      if (hasCredentials && isAllowedScheme && matchesConfiguredHost) {
+        val authHeader =
+          if (cfg.bearerToken.isNotBlank()) {
+            "Bearer ${cfg.bearerToken.trim()}"
+          } else {
+            okhttp3.Credentials.basic(cfg.username.trim(), cfg.password)
+          }
+        builder.header("Authorization", authHeader)
+      } else {
+        builder.removeHeader("Authorization")
+      }
+      chain.proceed(builder.build())
+    }
+
+    val dispatcher =
+      okhttp3.Dispatcher().apply {
+        maxRequests = 16
+        maxRequestsPerHost = 4
+      }
+
+    return OkHttpClient.Builder()
+      .dispatcher(dispatcher)
+      .connectTimeout(connectTimeoutSeconds, TimeUnit.SECONDS)
+      .readTimeout(readTimeoutSeconds, TimeUnit.SECONDS)
+      .writeTimeout(writeTimeoutSeconds, TimeUnit.SECONDS)
+      .followRedirects(true)
+      .followSslRedirects(true)
+      .retryOnConnectionFailure(true)
+      .addInterceptor(imageHeaderInterceptor)
+      .addInterceptor(RetryBackoffInterceptor(maxRetries = 1, initialDelayMs = 250L))
+      .addNetworkInterceptor(opdsImageAuthNetworkInterceptor)
       .build()
   }
 }

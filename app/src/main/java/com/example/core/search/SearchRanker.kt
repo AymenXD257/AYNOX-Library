@@ -3,6 +3,7 @@ package com.example.core.search
 import com.example.core.model.BookItem
 import com.example.core.model.SearchField
 import com.example.core.model.SearchQuery
+import com.example.core.model.SortOption
 import kotlin.math.min
 
 data class UserSearchSignals(
@@ -39,6 +40,184 @@ object SearchRanker {
 
   private const val MIN_BROADER_LEXICAL_SCORE = 24.0
 
+  private data class NormalizedIndexKey(
+    val id: String,
+    val title: String,
+    val subtitle: String?,
+    val authors: List<String>,
+    val subjects: List<String>,
+    val publisher: String?,
+    val descHash: Int,
+    val descLen: Int,
+  )
+
+  private data class NormalizedBookIndex(
+    val normTitle: String,
+    val normSubtitle: String,
+    val normFullTitle: String,
+    val normTitleSpaced: String,
+    val paddedFullTitleWords: String,
+    val normAuthor: String,
+    val paddedAuthorWords: String,
+    val normSubjects: String,
+    val paddedSubjectsWords: String,
+    val normPublisher: String,
+    val paddedPublisherWords: String,
+    val normDesc: String,
+    val titleWords: Set<String>,
+    val authorWords: Set<String>,
+    val subjectWords: Set<String>,
+    val publisherWords: Set<String>,
+    val descWords: Set<String>,
+    val bookLevels: Set<String>,
+  )
+
+  private class PhraseSpec(
+    val raw: String,
+    val padded: String,
+    val isSingleArabicWord: Boolean,
+  ) {
+    companion object {
+      fun of(raw: String): PhraseSpec {
+        val padded = SearchTextNormalizer.joinSplitWords(raw, padded = true)
+        val isSingleArabic =
+          raw.isNotEmpty() && !raw.contains(' ') && raw[0].code in 0x0600..0x06FF
+        return PhraseSpec(raw, padded, isSingleArabic)
+      }
+    }
+  }
+
+  private class PreparedQuery(
+    val query: SearchQuery,
+    val understanding: QueryUnderstanding,
+  ) {
+    val hasExplicitQueryText: Boolean = understanding.normalizedOriginal.isNotBlank()
+    val rawDigits: String = query.query.filter { it.isDigit() || it == 'X' || it == 'x' }
+    val normOrig: String = understanding.normalizedOriginal
+    val normCorr: String = understanding.normalizedCorrected
+    val normEff: String = understanding.normalizedEffective
+    val origAlnumSpaced: String = SearchTextNormalizer.joinSplitWords(normOrig)
+    val effAlnumSpaced: String = SearchTextNormalizer.joinSplitWords(normEff)
+    val origPhrase: PhraseSpec = PhraseSpec.of(normOrig)
+    val effAlnumPhrase: PhraseSpec = PhraseSpec.of(effAlnumSpaced)
+    val effPhrase: PhraseSpec = PhraseSpec.of(normEff)
+    val effectiveAllWords: List<String> = SearchTextNormalizer.extractWordsFromNormalized(normEff)
+    val distinctive: List<String> = understanding.distinctiveTerms
+    val canonicalSpecs: List<PhraseSpec> = understanding.canonicalTitles.map { PhraseSpec.of(it) }
+    val synonymSpecs: List<PhraseSpec> = understanding.subjectSynonyms.map { PhraseSpec.of(it) }
+    val expectedAuthorSpecs: List<PhraseSpec> = understanding.expectedAuthorTokens.map { PhraseSpec.of(it) }
+    val conflictSpecs: List<PhraseSpec> = understanding.conflictingDomainKeywords.map { PhraseSpec.of(it) }
+    val isSubjectSearch: Boolean = query.field == SearchField.SUBJECT || query.categoryFilter.isNotBlank()
+    val subjectWeight: Double = if (isSubjectSearch) 1.5 else 1.0
+    val isAuthorSearch: Boolean =
+      query.field == SearchField.AUTHOR ||
+        understanding.intent == QueryIntent.AUTHOR ||
+        query.authorFilter.isNotBlank()
+    val authorWeight: Double = if (isAuthorSearch) 2.0 else 1.0
+    val isPublisherSearch: Boolean = query.field == SearchField.PUBLISHER
+    val pubWeight: Double = if (isPublisherSearch) 2.6 else 1.0
+    val wantedLevel: String? = understanding.levelTokens.firstOrNull()
+    val queryWantsBasicAlgebra: Boolean =
+      wantedLevel == "1" &&
+        ("algebra" in effectiveAllWords || "algebre" in effectiveAllWords) &&
+        "linear" !in effectiveAllWords &&
+        "lineaire" !in effectiveAllWords &&
+        "abstract" !in effectiveAllWords
+    val wantedLang: String? =
+      query.language.code.takeIf { it.isNotBlank() } ?: understanding.detectedLanguageCode
+    val normAuthorFilter: String =
+      if (query.authorFilter.isBlank()) "" else SearchTextNormalizer.normalize(query.authorFilter)
+    val normCategoryFilter: String =
+      if (query.categoryFilter.isBlank()) "" else SearchTextNormalizer.normalize(query.categoryFilter)
+  }
+
+  private val normalizedBookCache: MutableMap<NormalizedIndexKey, NormalizedBookIndex> =
+    java.util.Collections.synchronizedMap(
+      object : java.util.LinkedHashMap<NormalizedIndexKey, NormalizedBookIndex>(1024, 0.75f, true) {
+        override fun removeEldestEntry(
+          eldest: MutableMap.MutableEntry<NormalizedIndexKey, NormalizedBookIndex>,
+        ): Boolean = size > 1024
+      },
+    )
+
+  fun clearCaches() {
+    normalizedBookCache.clear()
+  }
+
+  private fun getOrBuildNormalizedIndex(book: BookItem): NormalizedBookIndex {
+    val subtitleRaw = book.subtitle.orEmpty()
+    val publisherRaw = book.publisher.orEmpty()
+    val descRaw = book.description.orEmpty()
+    val cacheKey =
+      NormalizedIndexKey(
+        id = book.id,
+        title = book.title,
+        subtitle = book.subtitle,
+        authors = book.authors,
+        subjects = book.subjects,
+        publisher = book.publisher,
+        descHash = descRaw.hashCode(),
+        descLen = descRaw.length,
+      )
+    normalizedBookCache[cacheKey]?.let { return it }
+
+    val authorsJoined =
+      when (book.authors.size) {
+        0 -> ""
+        1 -> book.authors[0]
+        else -> book.authors.joinToString(" ")
+      }
+    val subjectsJoined =
+      when (book.subjects.size) {
+        0 -> ""
+        1 -> book.subjects[0]
+        else -> book.subjects.joinToString(" ")
+      }
+    val normTitle = SearchTextNormalizer.normalize(book.title)
+    val normSubtitle = if (subtitleRaw.isBlank()) "" else SearchTextNormalizer.normalize(subtitleRaw)
+    val normFullTitle =
+      when {
+        normTitle.isEmpty() -> normSubtitle
+        normSubtitle.isEmpty() -> normTitle
+        else -> "$normTitle $normSubtitle"
+      }
+    val normTitleSpaced = SearchTextNormalizer.joinSplitWords(normTitle)
+    val paddedFullTitleWords =
+      if (normFullTitle == normTitle && normTitleSpaced.isNotEmpty()) {
+        " $normTitleSpaced "
+      } else {
+        SearchTextNormalizer.joinSplitWords(normFullTitle, padded = true)
+      }
+    val normAuthor = if (authorsJoined.isBlank()) "" else SearchTextNormalizer.normalize(authorsJoined)
+    val normSubjects = if (subjectsJoined.isBlank()) "" else SearchTextNormalizer.normalize(subjectsJoined)
+    val normPublisher = if (publisherRaw.isBlank()) "" else SearchTextNormalizer.normalize(publisherRaw)
+    val normDesc = if (descRaw.isBlank()) "" else SearchTextNormalizer.normalize(descRaw)
+
+    val built =
+      NormalizedBookIndex(
+        normTitle = normTitle,
+        normSubtitle = normSubtitle,
+        normFullTitle = normFullTitle,
+        normTitleSpaced = normTitleSpaced,
+        paddedFullTitleWords = paddedFullTitleWords,
+        normAuthor = normAuthor,
+        paddedAuthorWords = if (normAuthor.isEmpty()) "" else SearchTextNormalizer.joinSplitWords(normAuthor, padded = true),
+        normSubjects = normSubjects,
+        paddedSubjectsWords = if (normSubjects.isEmpty()) "" else SearchTextNormalizer.joinSplitWords(normSubjects, padded = true),
+        normPublisher = normPublisher,
+        paddedPublisherWords = if (normPublisher.isEmpty()) "" else SearchTextNormalizer.joinSplitWords(normPublisher, padded = true),
+        normDesc = normDesc,
+        titleWords = SearchTextNormalizer.extractWordsFromNormalized(normFullTitle).toSet(),
+        authorWords = if (normAuthor.isEmpty()) emptySet() else SearchTextNormalizer.extractWordsFromNormalized(normAuthor).toSet(),
+        subjectWords = if (normSubjects.isEmpty()) emptySet() else SearchTextNormalizer.extractWordsFromNormalized(normSubjects).toSet(),
+        publisherWords = if (normPublisher.isEmpty()) emptySet() else SearchTextNormalizer.extractWordsFromNormalized(normPublisher).toSet(),
+        descWords = if (normDesc.isEmpty()) emptySet() else SearchTextNormalizer.extractWordsFromNormalized(normDesc).toSet(),
+        bookLevels = SearchTextNormalizer.extractLevelTokensFromNormalized(normFullTitle).toSet(),
+      )
+    normalizedBookCache[cacheKey] = built
+    return built
+  }
+
   fun scoreBook(
     book: BookItem,
     query: SearchQuery,
@@ -67,42 +246,53 @@ object SearchRanker {
     evaluationCache: MutableMap<String, RankedBookEvaluation>? = null,
   ): PartitionedRankedResults {
     val understanding = precomputedUnderstanding ?: QueryUnderstandingEngine.analyze(query)
-    val evals =
-      books.map { book ->
+    val prepared = PreparedQuery(query, understanding)
+    val evals = ArrayList<RankedBookEvaluation>(books.size)
+    for (i in 0 until books.size) {
+      val book = books[i]
+      val ev =
         if (evaluationCache != null) {
-          val key = "${book.id}|${book.additionalSources.size}|${book.providerId}"
-          evaluationCache.getOrPut(key) { evaluateBook(book, query, understanding, signals) }
+          val key =
+            "${book.id}|${book.additionalSources.size}|${book.downloadOptions.size}|${book.coverUrl.hashCode()}|${book.likesCount ?: 0}|${book.viewsCount ?: 0}|${book.downloadCount ?: 0}|${book.providerId}"
+          evaluationCache.getOrPut(key) { evaluateBookPrepared(book, prepared, signals) }
         } else {
-          evaluateBook(book, query, understanding, signals)
+          evaluateBookPrepared(book, prepared, signals)
         }
+      evals.add(ev)
+    }
+
+    val relevant = ArrayList<RankedBookEvaluation>(evals.size)
+    val evalMap = HashMap<String, RankedBookEvaluation>(evals.size * 2)
+    for (i in 0 until evals.size) {
+      val ev = evals[i]
+      evalMap[ev.book.id] = ev
+      if (ev.tier != RelevanceMatchTier.IRRELEVANT) {
+        relevant.add(ev)
       }
-    val relevant =
-      evals
-        .filter { it.tier != RelevanceMatchTier.IRRELEVANT }
-        .sortedWith(
-          compareBy<RankedBookEvaluation> { tierPriority(it.tier) }
-            .thenByDescending { it.score },
-        )
+    }
+    relevant.sortWith(
+      compareBy<RankedBookEvaluation> { tierPriority(it.tier) }
+        .thenByDescending { it.score },
+    )
 
-    val exact =
-      relevant
-        .filter {
-          it.tier == RelevanceMatchTier.EXACT_TITLE_OR_ISBN ||
-            it.tier == RelevanceMatchTier.STRONG_COURSE_OR_TITLE ||
-            it.tier == RelevanceMatchTier.EXACT_SUBJECT_OR_AUTHOR
-        }
-        .map { it.book }
-
-    val broader =
-      relevant
-        .filter { it.tier == RelevanceMatchTier.BROADER_RELATED }
-        .map { it.book }
+    val exact = ArrayList<BookItem>(relevant.size)
+    val broader = ArrayList<BookItem>(relevant.size)
+    val allSorted = ArrayList<BookItem>(relevant.size)
+    for (i in 0 until relevant.size) {
+      val ev = relevant[i]
+      allSorted.add(ev.book)
+      if (ev.tier == RelevanceMatchTier.BROADER_RELATED) {
+        broader.add(ev.book)
+      } else {
+        exact.add(ev.book)
+      }
+    }
 
     return PartitionedRankedResults(
       exactMatches = exact,
       broaderResults = broader,
-      allRelevantSorted = relevant.map { it.book },
-      evaluations = evals.associateBy { it.book.id },
+      allRelevantSorted = allSorted,
+      evaluations = evalMap,
     )
   }
 
@@ -111,31 +301,49 @@ object SearchRanker {
     query: SearchQuery,
     understanding: QueryUnderstanding,
     signals: UserSearchSignals = UserSearchSignals(),
+  ): RankedBookEvaluation =
+    evaluateBookPrepared(book, PreparedQuery(query, understanding), signals)
+
+  private fun evaluateBookPrepared(
+    book: BookItem,
+    prep: PreparedQuery,
+    signals: UserSearchSignals,
   ): RankedBookEvaluation {
-    val normTitle = SearchTextNormalizer.normalize(book.title)
-    val normSubtitle = SearchTextNormalizer.normalize(book.subtitle.orEmpty())
-    val normFullTitle = listOf(normTitle, normSubtitle).filter { it.isNotBlank() }.joinToString(" ")
-    val normAuthor = SearchTextNormalizer.normalize(book.authors.joinToString(" "))
-    val normSubjects = SearchTextNormalizer.normalize(book.subjects.joinToString(" "))
-    val normPublisher = SearchTextNormalizer.normalize(book.publisher.orEmpty())
-    val normDesc = SearchTextNormalizer.normalize(book.description.orEmpty())
-
-    val titleWords = SearchTextNormalizer.extractWords(book.title + " " + book.subtitle.orEmpty()).toSet()
-    val authorWords = SearchTextNormalizer.extractWords(book.authors.joinToString(" ")).toSet()
-    val subjectWords = SearchTextNormalizer.extractWords(book.subjects.joinToString(" ")).toSet()
-    val publisherWords = SearchTextNormalizer.extractWords(book.publisher.orEmpty()).toSet()
-    val descWords = SearchTextNormalizer.extractWords(book.description.orEmpty()).toSet()
-
-    // Browse mode with blank query & no text filter: rank by language + metadata quality
-    val hasExplicitQueryText = understanding.normalizedOriginal.isNotBlank()
+    val query = prep.query
+    val understanding = prep.understanding
+    // Fast-path browse mode with blank query & no text filter
+    val hasExplicitQueryText = prep.hasExplicitQueryText
     if (!hasExplicitQueryText && query.authorFilter.isBlank() && query.categoryFilter.isBlank()) {
       val meta = computeBoundedMetadataScore(book, query, understanding, signals)
       return RankedBookEvaluation(book, 20.0 + meta, RelevanceMatchTier.EXACT_SUBJECT_OR_AUTHOR, 20.0)
     }
 
+    val idx = getOrBuildNormalizedIndex(book)
+    val normTitle = idx.normTitle
+    val normFullTitle = idx.normFullTitle
+    val normTitleSpaced = idx.normTitleSpaced
+    val paddedFullTitleWords = idx.paddedFullTitleWords
+    val normAuthor = idx.normAuthor
+    val paddedAuthorWords = idx.paddedAuthorWords
+    val normSubjects = idx.normSubjects
+    val paddedSubjectsWords = idx.paddedSubjectsWords
+    val normPublisher = idx.normPublisher
+    val paddedPublisherWords = idx.paddedPublisherWords
+    val normDesc = idx.normDesc
+    val titleWords = idx.titleWords
+    val authorWords = idx.authorWords
+    val subjectWords = idx.subjectWords
+    val publisherWords = idx.publisherWords
+    val descWords = idx.descWords
+
     var lexicalScore = 0.0
     var bestTier = RelevanceMatchTier.IRRELEVANT
-    val reasons = mutableListOf<String>()
+    var reasons: MutableList<String>? = null
+
+    fun addReason(reason: String) {
+      val list = reasons ?: ArrayList<String>(3).also { reasons = it }
+      list.add(reason)
+    }
 
     fun promoteTier(candidate: RelevanceMatchTier) {
       if (tierPriority(candidate) < tierPriority(bestTier)) {
@@ -144,145 +352,139 @@ object SearchRanker {
     }
 
     // 0. Exact ISBN match
-    val rawDigits = query.query.filter { it.isDigit() || it == 'X' || it == 'x' }
+    val rawDigits = prep.rawDigits
     if (rawDigits.length >= 10 &&
       (book.isbn13?.contains(rawDigits, ignoreCase = true) == true ||
         book.isbn10?.contains(rawDigits, ignoreCase = true) == true)
     ) {
       lexicalScore += 520.0
       promoteTier(RelevanceMatchTier.EXACT_TITLE_OR_ISBN)
-      reasons += "Exact ISBN"
+      addReason("Exact ISBN")
     }
 
-    val normOrig = understanding.normalizedOriginal
-    val normCorr = understanding.normalizedCorrected
-    val normEff = understanding.normalizedEffective
-    val origAlnumSpaced = SearchTextNormalizer.splitNormalizedWords(normOrig).joinToString(" ")
-    val effAlnumSpaced = SearchTextNormalizer.splitNormalizedWords(normEff).joinToString(" ")
+    val normOrig = prep.normOrig
+    val normCorr = prep.normCorr
+    val normEff = prep.normEff
+    val origAlnumSpaced = prep.origAlnumSpaced
+    val effAlnumSpaced = prep.effAlnumSpaced
 
-    // 1. Exact title match (Original -> +500, Corrected -> +450)
+    // 1. Exact title match (Original -> +500, Corrected -> +450), Title Prefix (+340), Title Phrase (+325)
     var titleMatchedDistinctiveCount = 0
-    val distinctive = understanding.distinctiveTerms
-    val effectiveAllWords = SearchTextNormalizer.extractWords(understanding.effectiveQuery)
+    val distinctive = prep.distinctive
+    val effectiveAllWords = prep.effectiveAllWords
+    var matchedCanonicalTitle = false
 
     if (hasExplicitQueryText) {
       when {
         normTitle == normOrig || normTitle == origAlnumSpaced -> {
           lexicalScore += 500.0
           promoteTier(RelevanceMatchTier.EXACT_TITLE_OR_ISBN)
-          reasons += "Exact title match"
+          addReason("Exact title match")
         }
         understanding.shouldAutoApplyCorrection && (normTitle == normCorr || normTitle == effAlnumSpaced) -> {
           lexicalScore += 450.0
           promoteTier(RelevanceMatchTier.EXACT_TITLE_OR_ISBN)
-          reasons += "Corrected title match"
+          addReason("Corrected title match")
         }
         normFullTitle.startsWith(normEff) || normFullTitle.startsWith(effAlnumSpaced) -> {
-          lexicalScore += 370.0
+          lexicalScore += 333.0
           promoteTier(RelevanceMatchTier.STRONG_COURSE_OR_TITLE)
-          reasons += "Title prefix match"
+          addReason("Title prefix match")
         }
-        SearchTextNormalizer.containsWordOrPhrase(normFullTitle, normOrig) ||
-          SearchTextNormalizer.containsWordOrPhrase(normFullTitle, effAlnumSpaced) -> {
-          lexicalScore += 320.0
+        SearchTextNormalizer.containsWordOrPhrasePrecomputed(
+          normFullTitle,
+          paddedFullTitleWords,
+          titleWords,
+          prep.origPhrase.raw,
+          prep.origPhrase.padded,
+          prep.origPhrase.isSingleArabicWord,
+        ) ||
+          SearchTextNormalizer.containsWordOrPhrasePrecomputed(
+            normFullTitle,
+            paddedFullTitleWords,
+            titleWords,
+            prep.effAlnumPhrase.raw,
+            prep.effAlnumPhrase.padded,
+            prep.effAlnumPhrase.isSingleArabicWord,
+          ) -> {
+          lexicalScore += 325.0
           promoteTier(RelevanceMatchTier.STRONG_COURSE_OR_TITLE)
-          reasons += "Exact phrase in title"
+          addReason("Exact phrase in title")
         }
       }
 
-      // 2. Canonical course / book title matches (e.g. "Algebra 1" <-> "Introductory Algebra", "ASD1" <-> "Algorithmique et Structures de Données")
-      var matchedCanonicalTitle = false
-      if (understanding.canonicalTitles.isNotEmpty()) {
+      // 2. Canonical course / book title matches
+      if (prep.canonicalSpecs.isNotEmpty()) {
         val exactCanonical =
-          understanding.canonicalTitles.any { canon ->
-            normTitle == canon || SearchTextNormalizer.splitNormalizedWords(normTitle).joinToString(" ") == canon
+          prep.canonicalSpecs.any { spec ->
+            normTitle == spec.raw || normTitleSpaced == spec.raw
           }
         val phraseCanonical =
           !exactCanonical &&
-            understanding.canonicalTitles.any { canon ->
-              SearchTextNormalizer.containsWordOrPhrase(normFullTitle, canon)
+            prep.canonicalSpecs.any { spec ->
+              SearchTextNormalizer.containsWordOrPhrasePrecomputed(
+                normFullTitle,
+                paddedFullTitleWords,
+                titleWords,
+                spec.raw,
+                spec.padded,
+                spec.isSingleArabicWord,
+              )
             }
         if (exactCanonical) {
-          lexicalScore += 340.0
+          lexicalScore += 360.0
           promoteTier(RelevanceMatchTier.STRONG_COURSE_OR_TITLE)
           matchedCanonicalTitle = true
-          reasons += "Canonical course/book title"
+          addReason("Canonical course/book title")
         } else if (phraseCanonical) {
-          lexicalScore += 275.0
+          lexicalScore += 290.0
           promoteTier(RelevanceMatchTier.STRONG_COURSE_OR_TITLE)
           matchedCanonicalTitle = true
-          reasons += "Course/book match in title"
+          addReason("Course/book match in title")
         }
       }
 
-      // 3. Author verification & Author matching
-      val isAuthorSearch =
-        query.field == SearchField.AUTHOR ||
-          understanding.intent == QueryIntent.AUTHOR ||
-          query.authorFilter.isNotBlank()
-      val authorWeight = if (isAuthorSearch) 1.55 else 1.0
-
-      if (understanding.expectedAuthorTokens.isNotEmpty()) {
-        val expectedAuthorHit =
-          understanding.expectedAuthorTokens.any { authTok ->
-            SearchTextNormalizer.containsWordOrPhrase(normAuthor, authTok)
-          }
-        if (expectedAuthorHit) {
-          lexicalScore += 240.0
-          if (matchedCanonicalTitle || SearchTextNormalizer.containsWordOrPhrase(normFullTitle, "مقدمه") ||
-            SearchTextNormalizer.containsWordOrPhrase(normFullTitle, "muqaddimah")
-          ) {
-            // Actual primary book by the expected author (e.g. المقدمة by ابن خلدون)
-            lexicalScore += 180.0
-            promoteTier(RelevanceMatchTier.EXACT_TITLE_OR_ISBN)
-            reasons += "Primary work & author verified"
-          } else {
-            promoteTier(RelevanceMatchTier.EXACT_SUBJECT_OR_AUTHOR)
-            reasons += "Expected author match"
-          }
-        }
-      }
-
-      val authorHitScore =
-        when {
-          normAuthor == normOrig || normAuthor == normEff -> 260.0 * authorWeight
-          SearchTextNormalizer.containsWordOrPhrase(normAuthor, normEff) -> 175.0 * authorWeight
-          distinctive.isNotEmpty() && distinctive.all { SearchTextNormalizer.containsWordInSet(authorWords, normAuthor, it) } ->
-            145.0 * authorWeight
-          else -> {
-            val authHits = distinctive.count { SearchTextNormalizer.containsWordInSet(authorWords, normAuthor, it) }
-            if (authHits > 0) authHits * 42.0 * authorWeight else 0.0
-          }
-        }
-      if (authorHitScore > 0.0) {
-        lexicalScore += authorHitScore
-        if (authorHitScore >= 140.0) promoteTier(RelevanceMatchTier.EXACT_SUBJECT_OR_AUTHOR)
-        reasons += "Author match"
-      }
-
-      // 4. Distinctive token matching on title (word-boundary, NO generic single-word inflation)
+      // 3. Strong distinctive token matching on title
       if (distinctive.isNotEmpty()) {
-        titleMatchedDistinctiveCount =
-          distinctive.count { SearchTextNormalizer.containsWordInSet(titleWords, normFullTitle, it) }
+        var count = 0
+        for (i in 0 until distinctive.size) {
+          if (SearchTextNormalizer.containsWordInSet(titleWords, normFullTitle, distinctive[i])) {
+            count++
+          }
+        }
+        titleMatchedDistinctiveCount = count
 
         if (titleMatchedDistinctiveCount == distinctive.size) {
-          lexicalScore += 200.0
+          lexicalScore += 260.0
           promoteTier(RelevanceMatchTier.STRONG_COURSE_OR_TITLE)
-          reasons += "All query terms in title"
+          addReason("All query terms in title")
         } else if (titleMatchedDistinctiveCount > 0) {
           val ratio = titleMatchedDistinctiveCount.toDouble() / distinctive.size.toDouble()
-          lexicalScore += titleMatchedDistinctiveCount * 68.0
-          if (ratio >= 0.5 && understanding.expectedAuthorTokens.isEmpty()) {
-            promoteTier(RelevanceMatchTier.EXACT_SUBJECT_OR_AUTHOR)
-          } else if (ratio < 0.5) {
-            promoteTier(RelevanceMatchTier.BROADER_RELATED)
+          when {
+            ratio >= 0.65 && understanding.expectedAuthorTokens.isEmpty() -> {
+              lexicalScore += titleMatchedDistinctiveCount * 95.0
+              promoteTier(RelevanceMatchTier.STRONG_COURSE_OR_TITLE)
+              addReason("Strong title token match")
+            }
+            ratio >= 0.5 && understanding.expectedAuthorTokens.isEmpty() -> {
+              lexicalScore += titleMatchedDistinctiveCount * 68.0
+              promoteTier(RelevanceMatchTier.EXACT_SUBJECT_OR_AUTHOR)
+            }
+            else -> {
+              lexicalScore += titleMatchedDistinctiveCount * 68.0
+              promoteTier(RelevanceMatchTier.BROADER_RELATED)
+            }
           }
         }
       } else {
-        // Fallback when query consists only of short/numeric or generic words
-        val wordHits = effectiveAllWords.count { SearchTextNormalizer.containsWordInSet(titleWords, normFullTitle, it) }
+        var wordHits = 0
+        for (i in 0 until effectiveAllWords.size) {
+          if (SearchTextNormalizer.containsWordInSet(titleWords, normFullTitle, effectiveAllWords[i])) {
+            wordHits++
+          }
+        }
         if (wordHits == effectiveAllWords.size && effectiveAllWords.isNotEmpty()) {
-          lexicalScore += 180.0
+          lexicalScore += 220.0
           promoteTier(RelevanceMatchTier.STRONG_COURSE_OR_TITLE)
         } else if (wordHits > 0) {
           lexicalScore += wordHits * 45.0
@@ -290,31 +492,71 @@ object SearchRanker {
         }
       }
 
-      // 5. Subject & course synonym matching
-      val subjectWeight = if (query.field == SearchField.SUBJECT) 1.5 else 1.0
-      val subjDistinctiveHits =
-        distinctive.count { SearchTextNormalizer.containsWordInSet(subjectWords, normSubjects, it) }
-      val subjSynonymHits =
-        understanding.subjectSynonyms.count { syn ->
-          SearchTextNormalizer.containsWordOrPhrase(normSubjects, syn) ||
-            SearchTextNormalizer.containsWordOrPhrase(normFullTitle, syn)
+      // 4. Subject, category, and academic terminology match
+      val subjectWeight = prep.subjectWeight
+      val exactSubjectMatch =
+        normSubjects == normOrig ||
+          normSubjects == normEff ||
+          (
+            (normSubjects.contains(normOrig) || normSubjects.contains(normEff)) &&
+              book.subjects.any { rawSubj ->
+                val ns = SearchTextNormalizer.normalize(rawSubj)
+                ns == normOrig || ns == normEff
+              }
+            )
+      var subjDistinctiveHits = 0
+      if (normSubjects.isNotEmpty() && distinctive.isNotEmpty()) {
+        for (i in 0 until distinctive.size) {
+          if (SearchTextNormalizer.containsWordInSet(subjectWords, normSubjects, distinctive[i])) {
+            subjDistinctiveHits++
+          }
         }
+      }
+      var subjSynonymHits = 0
+      if (prep.synonymSpecs.isNotEmpty()) {
+        for (i in 0 until prep.synonymSpecs.size) {
+          val spec = prep.synonymSpecs[i]
+          if (SearchTextNormalizer.containsWordOrPhrasePrecomputed(
+              normSubjects,
+              paddedSubjectsWords,
+              subjectWords,
+              spec.raw,
+              spec.padded,
+              spec.isSingleArabicWord,
+            ) ||
+            SearchTextNormalizer.containsWordOrPhrasePrecomputed(
+              normFullTitle,
+              paddedFullTitleWords,
+              titleWords,
+              spec.raw,
+              spec.padded,
+              spec.isSingleArabicWord,
+            )
+          ) {
+            subjSynonymHits++
+          }
+        }
+      }
 
-      if (subjDistinctiveHits == distinctive.size && distinctive.isNotEmpty()) {
-        lexicalScore += 140.0 * subjectWeight
-        if (titleMatchedDistinctiveCount > 0 || matchedCanonicalTitle || subjSynonymHits >= 2) {
+      when {
+        exactSubjectMatch -> {
+          lexicalScore += 215.0 * subjectWeight
           promoteTier(RelevanceMatchTier.EXACT_SUBJECT_OR_AUTHOR)
-        } else {
+          addReason("Exact subject match")
+        }
+        subjDistinctiveHits == distinctive.size && distinctive.isNotEmpty() -> {
+          lexicalScore += 195.0 * subjectWeight
+          promoteTier(RelevanceMatchTier.EXACT_SUBJECT_OR_AUTHOR)
+          addReason("Subject match")
+        }
+        subjDistinctiveHits > 0 -> {
+          lexicalScore += subjDistinctiveHits * 42.0 * subjectWeight
           promoteTier(RelevanceMatchTier.BROADER_RELATED)
         }
-        reasons += "Subject match"
-      } else if (subjDistinctiveHits > 0) {
-        lexicalScore += subjDistinctiveHits * 38.0 * subjectWeight
-        promoteTier(RelevanceMatchTier.BROADER_RELATED)
       }
 
       if (subjSynonymHits > 0) {
-        val synBonus = min(subjSynonymHits * 34.0, 120.0)
+        val synBonus = min(subjSynonymHits * 34.0, if (exactSubjectMatch) 80.0 else 135.0) * subjectWeight
         lexicalScore += synBonus
         if (matchedCanonicalTitle || (subjSynonymHits >= 2 && titleMatchedDistinctiveCount > 0)) {
           promoteTier(RelevanceMatchTier.EXACT_SUBJECT_OR_AUTHOR)
@@ -323,55 +565,154 @@ object SearchRanker {
         }
       }
 
-      // 6. Publisher match
-      val pubWeight = if (query.field == SearchField.PUBLISHER) 1.7 else 1.0
-      if (SearchTextNormalizer.containsWordOrPhrase(normPublisher, normEff) ||
-        (distinctive.isNotEmpty() && distinctive.all { SearchTextNormalizer.containsWordInSet(publisherWords, normPublisher, it) })
-      ) {
-        lexicalScore += 95.0 * pubWeight
-        if (query.field == SearchField.PUBLISHER) promoteTier(RelevanceMatchTier.EXACT_SUBJECT_OR_AUTHOR)
-        else promoteTier(RelevanceMatchTier.BROADER_RELATED)
-        reasons += "Publisher match"
+      // 5. Author & Publisher match
+      val isAuthorSearch = prep.isAuthorSearch
+      val authorWeight = prep.authorWeight
+
+      if (prep.expectedAuthorSpecs.isNotEmpty() && normAuthor.isNotEmpty()) {
+        val expectedAuthorHit =
+          prep.expectedAuthorSpecs.any { spec ->
+            SearchTextNormalizer.containsWordOrPhrasePrecomputed(
+              normAuthor,
+              paddedAuthorWords,
+              authorWords,
+              spec.raw,
+              spec.padded,
+              spec.isSingleArabicWord,
+            )
+          }
+        if (expectedAuthorHit) {
+          lexicalScore += 240.0
+          if (matchedCanonicalTitle ||
+            SearchTextNormalizer.containsWordOrPhrasePrecomputed(
+              normFullTitle, paddedFullTitleWords, titleWords, "مقدمه", " مقدمه ", true,
+            ) ||
+            SearchTextNormalizer.containsWordOrPhrasePrecomputed(
+              normFullTitle, paddedFullTitleWords, titleWords, "muqaddimah", " muqaddimah ", false,
+            )
+          ) {
+            lexicalScore += 180.0
+            promoteTier(RelevanceMatchTier.EXACT_TITLE_OR_ISBN)
+            addReason("Primary work & author verified")
+          } else {
+            promoteTier(RelevanceMatchTier.EXACT_SUBJECT_OR_AUTHOR)
+            addReason("Expected author match")
+          }
+        }
       }
 
-      // 7. Description / keyword match (strictly distinctive terms only; never promote generic-only hits)
-      val descDistinctiveHits =
-        distinctive.count { SearchTextNormalizer.containsWordInSet(descWords, normDesc, it) }
-      if (descDistinctiveHits > 0) {
-        val descRatio =
-          if (distinctive.isEmpty()) 0.0
-          else descDistinctiveHits.toDouble() / distinctive.size.toDouble()
-        lexicalScore += min(descDistinctiveHits * 26.0, 85.0)
-        if (descRatio >= 1.0 && titleMatchedDistinctiveCount == 0 && subjDistinctiveHits == 0) {
-          promoteTier(RelevanceMatchTier.BROADER_RELATED)
-        } else if (descDistinctiveHits > 0 && bestTier == RelevanceMatchTier.IRRELEVANT) {
+      val authorHitScore =
+        if (normAuthor.isEmpty()) {
+          0.0
+        } else {
+          when {
+            normAuthor == normOrig || normAuthor == normEff -> 175.0 * authorWeight
+            SearchTextNormalizer.containsWordOrPhrasePrecomputed(
+              normAuthor,
+              paddedAuthorWords,
+              authorWords,
+              prep.effPhrase.raw,
+              prep.effPhrase.padded,
+              prep.effPhrase.isSingleArabicWord,
+            ) -> 145.0 * authorWeight
+            else -> {
+              var authHits = 0
+              for (i in 0 until distinctive.size) {
+                if (SearchTextNormalizer.containsWordInSet(authorWords, normAuthor, distinctive[i])) {
+                  authHits++
+                }
+              }
+              when {
+                distinctive.isNotEmpty() && authHits == distinctive.size -> 125.0 * authorWeight
+                authHits > 0 -> authHits * 38.0 * authorWeight
+                else -> 0.0
+              }
+            }
+          }
+        }
+      if (authorHitScore > 0.0) {
+        lexicalScore += authorHitScore
+        when {
+          isAuthorSearch && authorHitScore >= 125.0 -> promoteTier(RelevanceMatchTier.STRONG_COURSE_OR_TITLE)
+          authorHitScore >= 125.0 -> promoteTier(RelevanceMatchTier.EXACT_SUBJECT_OR_AUTHOR)
+          else -> promoteTier(RelevanceMatchTier.BROADER_RELATED)
+        }
+        addReason("Author match")
+      }
+
+      // Publisher match
+      if (normPublisher.isNotEmpty()) {
+        val isPublisherSearch = prep.isPublisherSearch
+        val pubWeight = prep.pubWeight
+        val pubMatched =
+          normPublisher == normOrig ||
+            normPublisher == normEff ||
+            SearchTextNormalizer.containsWordOrPhrasePrecomputed(
+              normPublisher,
+              paddedPublisherWords,
+              publisherWords,
+              prep.effPhrase.raw,
+              prep.effPhrase.padded,
+              prep.effPhrase.isSingleArabicWord,
+            ) ||
+            (distinctive.isNotEmpty() && distinctive.all { SearchTextNormalizer.containsWordInSet(publisherWords, normPublisher, it) })
+        if (pubMatched) {
+          lexicalScore += 90.0 * pubWeight
+          if (isPublisherSearch) promoteTier(RelevanceMatchTier.EXACT_SUBJECT_OR_AUTHOR)
+          else promoteTier(RelevanceMatchTier.BROADER_RELATED)
+          addReason("Publisher match")
+        }
+      }
+
+      // 6. Description / keyword match
+      if (normDesc.isNotEmpty() && distinctive.isNotEmpty()) {
+        var descDistinctiveHits = 0
+        for (i in 0 until distinctive.size) {
+          if (SearchTextNormalizer.containsWordInSet(descWords, normDesc, distinctive[i])) {
+            descDistinctiveHits++
+          }
+        }
+        if (descDistinctiveHits > 0) {
+          lexicalScore += min(descDistinctiveHits * 24.0, 80.0)
           promoteTier(RelevanceMatchTier.BROADER_RELATED)
         }
       }
 
-      // 8. Combined cross-field coverage check for multi-word queries (e.g. "Linear Algebra", "مقدمة ابن خلدون")
-      if (distinctive.size >= 2) {
-        val allBookWords = titleWords + authorWords + subjectWords + publisherWords
-        val combinedText = "$normFullTitle $normAuthor $normSubjects"
-        val coveredAcrossFields =
-          distinctive.count { term ->
-            SearchTextNormalizer.containsWordInSet(allBookWords, combinedText, term)
-          }
-        if (coveredAcrossFields == distinctive.size && lexicalScore >= 120.0) {
-          lexicalScore += 55.0
+      // 8. Combined cross-field coverage check for multi-word queries (zero HashSet union or string concat)
+      if (distinctive.size >= 2 && lexicalScore >= 120.0) {
+        var coveredAcrossFields = 0
+        for (i in 0 until distinctive.size) {
+          val term = distinctive[i]
+          val inAny =
+            SearchTextNormalizer.containsWordInSet(titleWords, normFullTitle, term) ||
+              (authorWords.isNotEmpty() && SearchTextNormalizer.containsWordInSet(authorWords, normAuthor, term)) ||
+              (subjectWords.isNotEmpty() && SearchTextNormalizer.containsWordInSet(subjectWords, normSubjects, term)) ||
+              (publisherWords.isNotEmpty() && SearchTextNormalizer.containsWordInSet(publisherWords, normPublisher, term))
+          if (inAny) coveredAcrossFields++ else break
+        }
+        if (coveredAcrossFields == distinctive.size) {
+          lexicalScore += 45.0
           promoteTier(RelevanceMatchTier.EXACT_SUBJECT_OR_AUTHOR)
         }
       }
 
       // 9. Course level alignment (e.g., "Algebra 1" vs "Algebra 2" or "Volume 2")
-      if (understanding.levelTokens.isNotEmpty() && lexicalScore > 0.0) {
-        val bookLevels = SearchTextNormalizer.extractLevelTokens("${book.title} ${book.subtitle.orEmpty()}")
-        val wantedLevel = understanding.levelTokens.first()
+      val bookLevels = idx.bookLevels
+      val wantedLevel = prep.wantedLevel
+      if (wantedLevel != null && lexicalScore > 0.0) {
         val hasWantedLevel =
           wantedLevel in bookLevels ||
-            (wantedLevel == "1" && listOf("introductory", "elementary", "beginning", "prealgebra", "fundamentals", "للمبتدئين", "مبادئ").any {
-              it in titleWords
-            })
+            (
+              wantedLevel == "1" && (
+                "introductory" in titleWords ||
+                  "elementary" in titleWords ||
+                  "beginning" in titleWords ||
+                  "prealgebra" in titleWords ||
+                  "fundamentals" in titleWords ||
+                  "للمبتدئين" in titleWords ||
+                  "مبادئ" in titleWords
+                )
+              )
         val hasConflictingLevel =
           bookLevels.isNotEmpty() && wantedLevel !in bookLevels
         when {
@@ -380,7 +721,6 @@ object SearchRanker {
           }
           hasConflictingLevel -> {
             lexicalScore -= 55.0
-            // A level-2/3 textbook should not sit inside Exact/Strong Course-1 results
             if (bestTier != RelevanceMatchTier.IRRELEVANT) {
               bestTier = RelevanceMatchTier.BROADER_RELATED
             }
@@ -389,18 +729,17 @@ object SearchRanker {
       }
 
       // 9b. Distinguish Algebra 1 from specialized Linear/Abstract Algebra unless explicitly queried or L1-tagged
-      val queryWantsBasicAlgebra =
-        understanding.levelTokens.contains("1") &&
-          ("algebra" in effectiveAllWords || "algebre" in effectiveAllWords) &&
-          "linear" !in effectiveAllWords &&
-          "lineaire" !in effectiveAllWords &&
-          "abstract" !in effectiveAllWords
-      if (queryWantsBasicAlgebra) {
-        val bookLevels = SearchTextNormalizer.extractLevelTokens("${book.title} ${book.subtitle.orEmpty()}")
+      if (prep.queryWantsBasicAlgebra) {
         val isSpecializedAlgebra =
-          SearchTextNormalizer.containsWordOrPhrase(normFullTitle, "linear algebra") ||
-            SearchTextNormalizer.containsWordOrPhrase(normFullTitle, "algebre lineaire") ||
-            SearchTextNormalizer.containsWordOrPhrase(normFullTitle, "abstract algebra")
+          SearchTextNormalizer.containsWordOrPhrasePrecomputed(
+            normFullTitle, paddedFullTitleWords, titleWords, "linear algebra", " linear algebra ", false,
+          ) ||
+            SearchTextNormalizer.containsWordOrPhrasePrecomputed(
+              normFullTitle, paddedFullTitleWords, titleWords, "algebre lineaire", " algebre lineaire ", false,
+            ) ||
+            SearchTextNormalizer.containsWordOrPhrasePrecomputed(
+              normFullTitle, paddedFullTitleWords, titleWords, "abstract algebra", " abstract algebra ", false,
+            )
         if (isSpecializedAlgebra && "1" !in bookLevels) {
           lexicalScore -= 85.0
           if (bestTier == RelevanceMatchTier.EXACT_TITLE_OR_ISBN || bestTier == RelevanceMatchTier.STRONG_COURSE_OR_TITLE) {
@@ -409,9 +748,8 @@ object SearchRanker {
         }
       }
 
-      // 9c. Language alignment for exact/strong matches (e.g., French "algèbre 1" prefers French L1 courses before English equivalents)
-      val wantedLang =
-        query.language.code.takeIf { it.isNotBlank() } ?: understanding.detectedLanguageCode
+      // 9c. Language alignment for exact/strong matches
+      val wantedLang = prep.wantedLang
       if (wantedLang != null &&
         book.language.lowercase().take(2) == wantedLang &&
         bestTier != RelevanceMatchTier.IRRELEVANT &&
@@ -421,17 +759,21 @@ object SearchRanker {
         lexicalScore += 40.0
       }
 
-      // 10. Conflicting domain guardrail: prevent off-topic physics/biology/fiction/self-help noise unless exact title match
-      if (understanding.conflictingDomainKeywords.isNotEmpty() &&
+      // 10. Conflicting domain guardrail
+      if (prep.conflictSpecs.isNotEmpty() &&
         bestTier != RelevanceMatchTier.EXACT_TITLE_OR_ISBN &&
         !matchedCanonicalTitle
       ) {
         val hasConflict =
-          understanding.conflictingDomainKeywords.any { kw ->
-            kw in titleWords ||
-              kw in subjectWords ||
-              SearchTextNormalizer.containsWordOrPhrase(normFullTitle, kw) ||
-              SearchTextNormalizer.containsWordOrPhrase(normSubjects, kw)
+          prep.conflictSpecs.any { spec ->
+            spec.raw in titleWords ||
+              spec.raw in subjectWords ||
+              SearchTextNormalizer.containsWordOrPhrasePrecomputed(
+                normFullTitle, paddedFullTitleWords, titleWords, spec.raw, spec.padded, spec.isSingleArabicWord,
+              ) ||
+              SearchTextNormalizer.containsWordOrPhrasePrecomputed(
+                normSubjects, paddedSubjectsWords, subjectWords, spec.raw, spec.padded, spec.isSingleArabicWord,
+              )
           }
         if (hasConflict) {
           lexicalScore -= 140.0
@@ -443,14 +785,16 @@ object SearchRanker {
     }
 
     // Explicit author / category filter bonuses
-    if (query.authorFilter.isNotBlank() &&
-      SearchTextNormalizer.containsNormalized(book.authors.joinToString(" "), query.authorFilter)
-    ) {
+    if (prep.normAuthorFilter.isNotEmpty() && idx.normAuthor.contains(prep.normAuthorFilter)) {
       lexicalScore += 80.0
       promoteTier(RelevanceMatchTier.EXACT_SUBJECT_OR_AUTHOR)
     }
-    if (query.categoryFilter.isNotBlank() &&
-      SearchTextNormalizer.containsNormalized(book.subjects.joinToString(" ") + " " + book.title, query.categoryFilter)
+    if (prep.normCategoryFilter.isNotEmpty() &&
+      (
+        idx.normSubjects.contains(prep.normCategoryFilter) ||
+          idx.normTitle.contains(prep.normCategoryFilter) ||
+          (prep.normCategoryFilter.contains(' ') && "${idx.normSubjects} ${idx.normTitle}".contains(prep.normCategoryFilter))
+        )
     ) {
       lexicalScore += 65.0
       promoteTier(RelevanceMatchTier.EXACT_SUBJECT_OR_AUTHOR)
@@ -467,7 +811,6 @@ object SearchRanker {
       )
     }
 
-    // Bounded tie-breaker bonuses (strictly smaller than any lexical tier gap)
     val metadataTieBreaker = computeBoundedMetadataScore(book, query, understanding, signals)
     val totalScore = lexicalScore + metadataTieBreaker
 
@@ -476,7 +819,7 @@ object SearchRanker {
       score = totalScore,
       tier = bestTier,
       lexicalScore = lexicalScore,
-      matchedReasons = reasons,
+      matchedReasons = reasons ?: emptyList(),
     )
   }
 
@@ -492,6 +835,94 @@ object SearchRanker {
     if (items.isEmpty()) return emptyList()
     if (query.query.isBlank()) return items.take(maxItems)
     return rankAndPartition(items, query).allRelevantSorted.take(maxItems)
+  }
+
+  fun sortSubsetByOption(
+    subset: List<BookItem>,
+    sortOption: SortOption,
+    evaluations: Map<String, RankedBookEvaluation> = emptyMap(),
+  ): List<BookItem> {
+    if (subset.size <= 1 || sortOption == SortOption.RELEVANCE) return subset
+    fun relScore(book: BookItem): Double = evaluations[book.id]?.score ?: 0.0
+
+    return when (sortOption) {
+      SortOption.RELEVANCE -> subset
+      SortOption.MOST_LIKED ->
+        subset.sortedWith(
+          compareByDescending<BookItem> { (it.likesCount ?: 0) > 0 }
+            .thenByDescending { it.likesCount ?: -1 }
+            .thenByDescending { relScore(it) }
+            .thenByDescending { it.comparablePopularityScore() },
+        )
+      SortOption.MOST_VIEWED ->
+        subset.sortedWith(
+          compareByDescending<BookItem> { (it.viewsCount ?: 0) > 0 }
+            .thenByDescending { it.viewsCount ?: -1 }
+            .thenByDescending { relScore(it) }
+            .thenByDescending { it.comparablePopularityScore() },
+        )
+      SortOption.MOST_DOWNLOADED ->
+        subset.sortedWith(
+          compareByDescending<BookItem> { (it.downloadCount ?: 0) > 0 }
+            .thenByDescending { it.downloadCount ?: -1 }
+            .thenByDescending { relScore(it) }
+            .thenByDescending { it.comparablePopularityScore() },
+        )
+      SortOption.HIGHEST_RATED ->
+        subset.sortedWith(
+          compareByDescending<BookItem> { (it.averageRating ?: 0.0) > 0.0 }
+            .thenByDescending { it.weightedRatingScore() }
+            .thenByDescending { it.ratingsCount ?: 0 }
+            .thenByDescending { relScore(it) }
+            .thenByDescending { it.comparablePopularityScore() },
+        )
+      SortOption.MOST_CITED ->
+        subset.sortedWith(
+          compareByDescending<BookItem> { (it.citationsOrReadsCount ?: 0) > 0 }
+            .thenByDescending { it.citationsOrReadsCount ?: -1 }
+            .thenByDescending { relScore(it) }
+            .thenByDescending { it.comparablePopularityScore() },
+        )
+      SortOption.POPULARITY ->
+        subset.sortedWith(
+          compareByDescending<BookItem> { it.hasAnyPopularityMetric }
+            .thenByDescending { it.comparablePopularityScore() }
+            .thenByDescending { relScore(it) },
+        )
+      SortOption.TITLE_ASC -> {
+        val normTitleById = HashMap<String, String>(subset.size)
+        for (book in subset) {
+          normTitleById[book.id] = getOrBuildNormalizedIndex(book).normTitle
+        }
+        subset.sortedWith(
+          compareBy<BookItem> { normTitleById[it.id].orEmpty() }
+            .thenByDescending { relScore(it) },
+        )
+      }
+      SortOption.AUTHOR_ASC -> {
+        val normAuthorById = HashMap<String, String>(subset.size)
+        for (book in subset) {
+          normAuthorById[book.id] = SearchTextNormalizer.normalize(book.primaryAuthor)
+        }
+        subset.sortedWith(
+          compareBy<BookItem> { normAuthorById[it.id].orEmpty() }
+            .thenByDescending { relScore(it) },
+        )
+      }
+      SortOption.DATE_DESC ->
+        subset.sortedWith(
+          compareByDescending<BookItem> { it.publishedYearInt != null }
+            .thenByDescending { it.publishedYearInt ?: Int.MIN_VALUE }
+            .thenByDescending { it.publishedDate.orEmpty() }
+            .thenByDescending { relScore(it) },
+        )
+      SortOption.DATE_ASC ->
+        subset.sortedWith(
+          compareByDescending<BookItem> { it.publishedYearInt != null }
+            .thenBy<BookItem> { it.publishedYearInt ?: Int.MAX_VALUE }
+            .thenByDescending { relScore(it) },
+        )
+    }
   }
 
   private fun computeBoundedMetadataScore(
@@ -515,10 +946,11 @@ object SearchRanker {
     if (!book.isbn13.isNullOrBlank() || !book.isbn10.isNullOrBlank()) meta += 1.5
     if (book.id in signals.downloadedBookIds) meta += 3.0
     meta += min(book.additionalSources.size * 1.0, 3.0)
-    book.downloadCount?.let { count ->
-      if (count > 0) meta += min(count / 2000.0, 3.0)
+    val popScore = book.comparablePopularityScore()
+    if (popScore > 0.0) {
+      meta += popScore * 14.0
     }
-    return min(meta, 28.0)
+    return min(meta, 36.0)
   }
 
   private fun tierPriority(tier: RelevanceMatchTier): Int =

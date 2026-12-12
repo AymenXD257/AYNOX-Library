@@ -2,6 +2,7 @@ package com.example.data.repository
 
 import com.example.core.model.AvailabilityFilter
 import com.example.core.model.BookCategories
+import com.example.core.model.BookIdentityHelper
 import com.example.core.model.BookItem
 import com.example.core.model.CachedSearchPayload
 import com.example.core.model.FormatFilter
@@ -17,6 +18,7 @@ import com.example.core.model.SearchQuery
 import com.example.core.model.SortOption
 import com.example.core.model.UnifiedSearchResponse
 import com.example.core.model.YearFilter
+import com.example.core.network.CoverUrlHelper
 import com.example.core.search.PartitionedRankedResults
 import com.example.core.search.QueryUnderstanding
 import com.example.core.search.QueryUnderstandingEngine
@@ -49,12 +51,20 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeoutOrNull
 
-class BookSearchRepository(
-  private val providers: List<BookProvider>,
+class BookSearchRepository private constructor(
+  private val providersSupplier: () -> List<BookProvider>,
   private val libraryDao: LibraryDao,
   private val moshi: Moshi,
-  private val disabledProviderIdsProvider: suspend () -> Set<String> = { emptySet() },
+  private val disabledProviderIdsProvider: suspend () -> Set<String>,
 ) {
+  constructor(
+    providers: List<BookProvider>,
+    libraryDao: LibraryDao,
+    moshi: Moshi,
+    disabledProviderIdsProvider: suspend () -> Set<String> = { emptySet() },
+  ) : this({ providers }, libraryDao, moshi, disabledProviderIdsProvider)
+
+  private val resolvedProviders: List<BookProvider> by lazy { providersSupplier() }
   private val cacheAdapter by lazy { moshi.adapter(CachedSearchPayload::class.java) }
   private val bookAdapter by lazy { moshi.adapter(BookItem::class.java) }
 
@@ -84,15 +94,17 @@ class BookSearchRepository(
   private val cacheWriteCount = AtomicInteger(0)
   private val lastCachePruneAtMs = AtomicLong(0L)
   private val bookIndexWriteCount = AtomicInteger(0)
+  @Volatile private var suggestionPoolCache: List<BookItem> = emptyList()
+  @Volatile private var suggestionPoolCachedAtMs: Long = 0L
 
   val recentSearches: Flow<List<RecentSearchEntity>> = libraryDao.observeRecentSearches()
 
   fun getProviders(tier: ProviderTier? = null): List<ProviderDescriptor> =
-    providers
+    resolvedProviders
       .map { it.descriptor }
       .filter { tier == null || it.tier == tier }
 
-  fun getProviderById(id: String): BookProvider? = providers.firstOrNull { it.descriptor.id == id }
+  fun getProviderById(id: String): BookProvider? = resolvedProviders.firstOrNull { it.descriptor.id == id }
 
   /**
    * Streams progressive search results:
@@ -116,11 +128,12 @@ class BookSearchRepository(
       val disabledIds = runCatching { disabledProviderIdsProvider() }.getOrDefault(emptySet())
       val activeProviders =
         VerifiedSourceRegistry.selectRelevantProviders(
-          allProviders = providers,
+          allProviders = resolvedProviders,
           query = query,
           disabledProviderIds = disabledIds,
           searchAllLibraries = searchAllLibraries,
           defaultMaxSources = 7,
+          precomputedUnderstanding = understanding,
         )
       val cacheKey = buildCacheKey(query, searchAllLibraries)
       val now = System.currentTimeMillis()
@@ -131,7 +144,14 @@ class BookSearchRepository(
 
       // Step 1: Immediate cache emission (stale-while-revalidate when online, offline fallback when offline)
       if (cachedEntry != null && (!isOnline || !forceRefresh)) {
-        val partitioned = applyFiltersAndPartition(cachedEntry.payload.books, query, signals, downloadedIds)
+        val partitioned =
+          applyFiltersAndPartition(
+            items = cachedEntry.payload.books,
+            query = query,
+            signals = signals,
+            downloadedIds = downloadedIds,
+            precomputedUnderstanding = understanding,
+          )
         val cachedStatuses =
           activeProviders.map {
             ProviderStatus(
@@ -173,7 +193,14 @@ class BookSearchRepository(
               resultCount = localMatches.count { b -> b.providerId == it.descriptor.id },
             )
           }
-        val partitionedOffline = applyFiltersAndPartition(localMatches, query, signals, downloadedIds)
+        val partitionedOffline =
+          applyFiltersAndPartition(
+            items = localMatches,
+            query = query,
+            signals = signals,
+            downloadedIds = downloadedIds,
+            precomputedUnderstanding = understanding,
+          )
         send(
           buildSearchResponse(
             partitioned = partitionedOffline,
@@ -321,43 +348,84 @@ class BookSearchRepository(
       }
 
       val completedResults = mutableListOf<ProviderSearchResult>()
-      val streamEvalCache = HashMap<String, RankedBookEvaluation>(128)
-      val dedupKeyCache = HashMap<String, String>(128)
-      repeat(activeProviders.size) {
-        val nextResult = resultsChannel.receive()
-        completedResults += nextResult
+      val streamEvalCache = HashMap<String, RankedBookEvaluation>(192)
+      val dedupKeyCache = HashMap<String, String>(192)
+      val deduplicator = StreamingBookDeduplicator(dedupKeyCache)
+      var rawTotalCount = 0
+      var lastDeduplicated: List<BookItem> = emptyList()
+      var lastPartitioned: PartitionedRankedResults? = null
+      while (completedResults.size < activeProviders.size) {
+        val batch = ArrayList<ProviderSearchResult>(4)
+        batch.add(resultsChannel.receive())
+        while (completedResults.size + batch.size < activeProviders.size) {
+          val ready = resultsChannel.tryReceive().getOrNull() ?: break
+          batch.add(ready)
+        }
 
-        val isFinal = completedResults.size == activeProviders.size
-        val rawItems = completedResults.flatMap { it.items }
-        val deduplicated = deduplicateBooks(rawItems, dedupKeyCache)
+        var receivedItemsCount = 0
+        for (nextResult in batch) {
+          completedResults += nextResult
+          receivedItemsCount += nextResult.items.size
+          rawTotalCount += nextResult.items.size
+
+          for (rawItem in nextResult.items) {
+            val normalizedCover = CoverUrlHelper.normalizeCoverUrl(rawItem.coverUrl)
+            val item =
+              if (normalizedCover == rawItem.coverUrl) rawItem
+              else rawItem.copy(coverUrl = normalizedCover)
+            deduplicator.add(item)
+          }
+        }
+
+        val isFinal = completedResults.size >= activeProviders.size
+        val cachedPartitioned = lastPartitioned
+        val deduplicated =
+          if (receivedItemsCount > 0 || cachedPartitioned == null) {
+            deduplicator.snapshot().also { lastDeduplicated = it }
+          } else {
+            lastDeduplicated
+          }
         val partitioned =
-          applyFiltersAndPartition(
-            items = deduplicated,
-            query = query,
-            signals = signals,
-            downloadedIds = downloadedIds,
-            precomputedUnderstanding = understanding,
-            evaluationCache = streamEvalCache,
-          )
+          if (receivedItemsCount > 0 || cachedPartitioned == null) {
+            applyFiltersAndPartition(
+              items = deduplicated,
+              query = query,
+              signals = signals,
+              downloadedIds = downloadedIds,
+              precomputedUnderstanding = understanding,
+              evaluationCache = streamEvalCache,
+            ).also { lastPartitioned = it }
+          } else {
+            cachedPartitioned
+          }
         val anyOnlineSuccess = completedResults.any { it.status.state == ProviderStatusState.ONLINE }
         val anyHasMore = completedResults.any { it.hasMore }
 
+        var shouldPersistAfterSend = false
+        var persistPayload: CachedSearchPayload? = null
+        var persistBooks: List<BookItem> = emptyList()
         if (isFinal && anyOnlineSuccess && deduplicated.isNotEmpty()) {
-          writeCache(
-            cacheKey = cacheKey,
-            payload = CachedSearchPayload(books = deduplicated, hasMore = anyHasMore),
-            now = System.currentTimeMillis(),
-            ttlMs = effectiveTtlMs,
-          )
-          indexCachedBooks(deduplicated)
+          val writeAtMs = System.currentTimeMillis()
+          val payload = CachedSearchPayload(books = deduplicated, hasMore = anyHasMore)
+          memoryCache.put(cacheKey, MemoryCacheEntry(payload, writeAtMs, writeAtMs + effectiveTtlMs))
+          shouldPersistAfterSend = true
+          persistPayload = payload
+          persistBooks = deduplicated
         }
 
         // Preserve any stale cached results if every single provider failed at the very end
-        if (isFinal && rawItems.isEmpty() && !anyOnlineSuccess && cachedEntry != null) {
-          val cachedPartitioned = applyFiltersAndPartition(cachedEntry.payload.books, query, signals, downloadedIds)
+        if (isFinal && rawTotalCount == 0 && !anyOnlineSuccess && cachedEntry != null) {
+          val fallbackPartitioned =
+            applyFiltersAndPartition(
+              items = cachedEntry.payload.books,
+              query = query,
+              signals = signals,
+              downloadedIds = downloadedIds,
+              precomputedUnderstanding = understanding,
+            )
           send(
             buildSearchResponse(
-              partitioned = cachedPartitioned,
+              partitioned = fallbackPartitioned,
               understanding = understanding,
               providerStatuses = completedResults.map { it.status },
               totalRawResults = cachedEntry.payload.books.size,
@@ -375,7 +443,7 @@ class BookSearchRepository(
               partitioned = partitioned,
               understanding = understanding,
               providerStatuses = completedResults.map { it.status },
-              totalRawResults = rawItems.size,
+              totalRawResults = rawTotalCount,
               fromCache = false,
               hasMore = anyHasMore,
               elapsedMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L),
@@ -384,6 +452,18 @@ class BookSearchRepository(
               targetProviderCount = activeProviders.size,
             ),
           )
+        }
+
+        // Defer JSON serialization & SQLite upserts until after the UI has received the final emission.
+        if (shouldPersistAfterSend && persistPayload != null) {
+          val nowWrite = System.currentTimeMillis()
+          writeSearchCacheToDb(
+            cacheKey = cacheKey,
+            payload = persistPayload,
+            now = nowWrite,
+            ttlMs = effectiveTtlMs,
+          )
+          indexCachedBooks(persistBooks)
         }
       }
       resultsChannel.close()
@@ -415,6 +495,8 @@ class BookSearchRepository(
   fun clearInMemoryCaches() {
     memoryCache.evictAll()
     providerResponseCache.evictAll()
+    suggestionPoolCache = emptyList()
+    suggestionPoolCachedAtMs = 0L
   }
 
   suspend fun buildLiveSuggestions(
@@ -422,20 +504,37 @@ class BookSearchRepository(
     recent: List<RecentSearchEntity>,
   ): LiveSuggestionsPayload {
     val norm = SearchTextNormalizer.normalize(input)
-    val cachedEntities =
-      if (norm.length >= 2) libraryDao.searchCachedBooks(norm)
-      else libraryDao.getCachedBooksOnce().take(12)
-    val cachedBooks =
-      cachedEntities.mapNotNull { runCatching { bookAdapter.fromJson(it.bookJson) }.getOrNull() }
+    val now = System.currentTimeMillis()
+    var pool = suggestionPoolCache
+    if (pool.isEmpty() || (now - suggestionPoolCachedAtMs) >= 10_000L) {
+      val warmEntities = libraryDao.getCachedBooksOnce().take(24)
+      pool =
+        warmEntities.mapNotNull { runCatching { bookAdapter.fromJson(it.bookJson) }.getOrNull() }
+      suggestionPoolCache = pool
+      suggestionPoolCachedAtMs = now
+    }
 
-    val matchingCachedBooks =
-      if (norm.isEmpty()) cachedBooks.take(6)
-      else cachedBooks.filter {
+    var matchingCachedBooks =
+      if (norm.isEmpty()) pool.take(6)
+      else pool.filter {
         SearchTextNormalizer.containsNormalized(it.title, input) ||
           SearchTextNormalizer.containsNormalized(it.authors.joinToString(" "), input) ||
           SearchTextNormalizer.containsNormalized(it.subjects.joinToString(" "), input)
       }.take(6)
 
+    // Fallback to DB LIKE query only when typed prefix has no hit in the warm in-memory suggestion pool
+    if (matchingCachedBooks.isEmpty() && norm.length >= 2) {
+      val dbHits =
+        libraryDao.searchCachedBooks(norm)
+          .take(8)
+          .mapNotNull { runCatching { bookAdapter.fromJson(it.bookJson) }.getOrNull() }
+      if (dbHits.isNotEmpty()) {
+        matchingCachedBooks = dbHits.take(6)
+        suggestionPoolCache = (dbHits + pool).distinctBy { it.id }.take(60)
+      }
+    }
+
+    val sourceForAuthorsAndTitles = if (matchingCachedBooks.isNotEmpty()) matchingCachedBooks else pool
     val matchingCategories =
       if (norm.isEmpty()) BookCategories.defaults.take(6)
       else BookCategories.defaults.filter { cat ->
@@ -446,13 +545,13 @@ class BookSearchRepository(
       }.take(5)
 
     val authorsPool =
-      (cachedBooks.flatMap { it.authors } + curatedAuthors)
+      (sourceForAuthorsAndTitles.flatMap { it.authors } + curatedAuthors)
         .distinct()
     val matchingAuthors =
       if (norm.isEmpty()) authorsPool.take(6)
       else authorsPool.filter { SearchTextNormalizer.containsNormalized(it, input) }.take(5)
 
-    val titlesPool = cachedBooks.map { it.title }.distinct()
+    val titlesPool = sourceForAuthorsAndTitles.map { it.title }.distinct()
     val matchingTitles =
       if (norm.isEmpty()) titlesPool.take(5)
       else titlesPool.filter { SearchTextNormalizer.containsNormalized(it, input) }.take(5)
@@ -579,60 +678,167 @@ class BookSearchRepository(
     dedupKeyCache: MutableMap<String, String>? = null,
   ): List<BookItem> {
     if (items.isEmpty()) return emptyList()
-    val grouped = LinkedHashMap<String, MutableList<BookItem>>()
+    val deduplicator = StreamingBookDeduplicator(dedupKeyCache)
     for (item in items) {
+      deduplicator.add(item)
+    }
+    return deduplicator.snapshot()
+  }
+
+  private inner class StreamingBookDeduplicator(
+    private val dedupKeyCache: MutableMap<String, String>?,
+  ) {
+    private val groupedByNormKey = LinkedHashMap<String, MutableList<BookItem>>(192)
+    private val dedupedList = ArrayList<BookItem>(192)
+    private val indexByNormKey = HashMap<String, Int>(192)
+    private val indexByBookId = HashMap<String, Int>(192)
+    private val normKeyAtSlot = ArrayList<String>(192)
+
+    fun add(rawItem: BookItem) {
+      val cacheIdKey = "${rawItem.id}\u0000${rawItem.title}\u0000${rawItem.primaryAuthor}\u0000${rawItem.isbn13.orEmpty()}"
       val normKey =
-        if (dedupKeyCache != null) dedupKeyCache.getOrPut(item.id) { normalizedDedupKey(item) }
-        else normalizedDedupKey(item)
-      grouped.getOrPut(normKey) { mutableListOf() }.add(item)
-    }
-    return grouped.values.map { duplicates ->
-      if (duplicates.size == 1) {
-        duplicates.first()
-      } else {
-        val primary =
-          duplicates.maxByOrNull { candidate ->
-            var score = 0
-            if (candidate.hasDownloadableFile) score += 10
-            if (!candidate.coverUrl.isNullOrBlank()) score += 4
-            if (!candidate.description.isNullOrBlank()) score += 3
-            if (!candidate.isbn13.isNullOrBlank() || !candidate.isbn10.isNullOrBlank()) score += 2
-            if (candidate.isFree) score += 1
-            score
-          } ?: duplicates.first()
-
-        val mergedDownloads =
-          duplicates
-            .flatMap { it.downloadOptions }
-            .distinctBy { "${it.format.name}:${it.url}" }
-        val otherSources =
-          duplicates
-            .map { it.providerName }
-            .filter { it != primary.providerName }
-            .distinct()
-
-        primary.copy(
-          subtitle = primary.subtitle ?: duplicates.firstNotNullOfOrNull { it.subtitle },
-          publisher = primary.publisher ?: duplicates.firstNotNullOfOrNull { it.publisher },
-          downloadOptions = mergedDownloads.ifEmpty { primary.downloadOptions },
-          coverUrl = primary.coverUrl ?: duplicates.firstNotNullOfOrNull { it.coverUrl },
-          description = primary.description ?: duplicates.firstNotNullOfOrNull { it.description },
-          isbn13 = primary.isbn13 ?: duplicates.firstNotNullOfOrNull { it.isbn13 },
-          isbn10 = primary.isbn10 ?: duplicates.firstNotNullOfOrNull { it.isbn10 },
-          license = primary.license ?: duplicates.firstNotNullOfOrNull { it.license },
-          downloadCount = primary.downloadCount ?: duplicates.firstNotNullOfOrNull { it.downloadCount },
-          additionalSources = otherSources,
-        )
+        if (dedupKeyCache != null) dedupKeyCache.getOrPut(cacheIdKey) { normalizedDedupKey(rawItem) }
+        else normalizedDedupKey(rawItem)
+      val existingNormIdx = indexByNormKey[normKey]
+      if (existingNormIdx != null) {
+        val group = groupedByNormKey.getValue(normKey)
+        group.add(rawItem)
+        val oldBook = dedupedList[existingNormIdx]
+        var merged = mergeDuplicateGroup(group)
+        val idOwner = indexByBookId[merged.id]
+        if (idOwner != null && idOwner != existingNormIdx) {
+          val alt = group.firstOrNull { candidate ->
+            val o = indexByBookId[candidate.id]
+            o == null || o == existingNormIdx
+          }
+          val safeId = alt?.id ?: BookIdentityHelper.disambiguateId(merged, indexByBookId.keys)
+          merged = merged.copy(id = safeId)
+        }
+        if (oldBook.id != merged.id && indexByBookId[oldBook.id] == existingNormIdx) {
+          indexByBookId.remove(oldBook.id)
+        }
+        indexByBookId[merged.id] = existingNormIdx
+        dedupedList[existingNormIdx] = merged
+        return
       }
+
+      val existingIdIdx = indexByBookId[rawItem.id]
+      if (existingIdIdx != null) {
+        val existing = dedupedList[existingIdIdx]
+        if (BookIdentityHelper.areSameSourceItem(existing, rawItem)) {
+          val targetNormKey = normKeyAtSlot[existingIdIdx]
+          val group = groupedByNormKey.getValue(targetNormKey)
+          group.add(rawItem)
+          var merged = mergeDuplicateGroup(group)
+          val idOwner = indexByBookId[merged.id]
+          if (idOwner != null && idOwner != existingIdIdx) {
+            merged = merged.copy(id = existing.id)
+          }
+          if (existing.id != merged.id && indexByBookId[existing.id] == existingIdIdx) {
+            indexByBookId.remove(existing.id)
+          }
+          indexByBookId[merged.id] = existingIdIdx
+          dedupedList[existingIdIdx] = merged
+          return
+        }
+        val uniqueId = BookIdentityHelper.disambiguateId(rawItem, indexByBookId.keys)
+        val uniqueItem = rawItem.copy(id = uniqueId)
+        val newIdx = dedupedList.size
+        groupedByNormKey[normKey] = ArrayList<BookItem>(2).apply { add(uniqueItem) }
+        indexByNormKey[normKey] = newIdx
+        indexByBookId[uniqueId] = newIdx
+        normKeyAtSlot.add(normKey)
+        dedupedList.add(uniqueItem)
+        return
+      }
+
+      val newIdx = dedupedList.size
+      groupedByNormKey[normKey] = ArrayList<BookItem>(2).apply { add(rawItem) }
+      indexByNormKey[normKey] = newIdx
+      indexByBookId[rawItem.id] = newIdx
+      normKeyAtSlot.add(normKey)
+      dedupedList.add(rawItem)
     }
+
+    fun snapshot(): List<BookItem> = dedupedList.toList()
+  }
+
+  private fun mergeDuplicateGroup(duplicates: List<BookItem>): BookItem {
+    if (duplicates.size == 1) {
+      val single = duplicates.first()
+      val normalizedCover = CoverUrlHelper.normalizeCoverUrl(single.coverUrl)
+      return if (normalizedCover == single.coverUrl) single else single.copy(coverUrl = normalizedCover)
+    }
+    val primary =
+      duplicates.maxByOrNull { candidate ->
+        var score = 0
+        if (candidate.hasDownloadableFile) score += 10
+        if (CoverUrlHelper.normalizeCoverUrl(candidate.coverUrl) != null) score += 4
+        if (!candidate.description.isNullOrBlank()) score += 3
+        if (!candidate.isbn13.isNullOrBlank() || !candidate.isbn10.isNullOrBlank()) score += 2
+        if (candidate.isFree) score += 1
+        score
+      } ?: duplicates.first()
+
+    val mergedDownloads =
+      duplicates
+        .flatMap { it.downloadOptions }
+        .distinctBy { "${it.format.name}:${it.url}" }
+    val otherSources =
+      duplicates
+        .map { it.providerName }
+        .filter { it != primary.providerName }
+        .distinct()
+
+    val bestLikes = duplicates.filter { (it.likesCount ?: 0) > 0 }.maxByOrNull { it.likesCount ?: 0 }
+    val bestViews = duplicates.filter { (it.viewsCount ?: 0) > 0 }.maxByOrNull { it.viewsCount ?: 0 }
+    val bestDownloads = duplicates.filter { (it.downloadCount ?: 0) > 0 }.maxByOrNull { it.downloadCount ?: 0 }
+    val bestRating = duplicates.filter { (it.averageRating ?: 0.0) > 0.0 }.maxByOrNull { it.weightedRatingScore() }
+    val bestCitations = duplicates.filter { (it.citationsOrReadsCount ?: 0) > 0 }.maxByOrNull { it.citationsOrReadsCount ?: 0 }
+    val bestStars = duplicates.filter { (it.starsCount ?: 0) > 0 }.maxByOrNull { it.starsCount ?: 0 }
+    val bestReadingLog = duplicates.filter { (it.readingLogAddsCount ?: 0) > 0 }.maxByOrNull { it.readingLogAddsCount ?: 0 }
+    val bestWantToRead = duplicates.filter { (it.wantToReadAddsCount ?: 0) > 0 }.maxByOrNull { it.wantToReadAddsCount ?: 0 }
+    val bestEditions = duplicates.filter { (it.editionsCount ?: 0) > 0 }.maxByOrNull { it.editionsCount ?: 0 }
+    val bestCoverUrl = CoverUrlHelper.selectBestCoverUrl(duplicates.map { it.coverUrl })
+
+    return primary.copy(
+      subtitle = primary.subtitle ?: duplicates.firstNotNullOfOrNull { it.subtitle },
+      publisher = primary.publisher ?: duplicates.firstNotNullOfOrNull { it.publisher },
+      downloadOptions = mergedDownloads.ifEmpty { primary.downloadOptions },
+      coverUrl = bestCoverUrl,
+      description = primary.description ?: duplicates.firstNotNullOfOrNull { it.description },
+      isbn13 = primary.isbn13 ?: duplicates.firstNotNullOfOrNull { it.isbn13 },
+      isbn10 = primary.isbn10 ?: duplicates.firstNotNullOfOrNull { it.isbn10 },
+      license = primary.license ?: duplicates.firstNotNullOfOrNull { it.license },
+      downloadCount = primary.downloadCount?.takeIf { it > 0 } ?: bestDownloads?.downloadCount,
+      downloadsSource = primary.downloadsSource ?: bestDownloads?.downloadsSource,
+      likesCount = primary.likesCount?.takeIf { it > 0 } ?: bestLikes?.likesCount,
+      likesSource = primary.likesSource ?: bestLikes?.likesSource,
+      viewsCount = primary.viewsCount?.takeIf { it > 0 } ?: bestViews?.viewsCount,
+      viewsSource = primary.viewsSource ?: bestViews?.viewsSource,
+      averageRating = primary.averageRating?.takeIf { it > 0.0 } ?: bestRating?.averageRating,
+      ratingsCount = primary.ratingsCount?.takeIf { it > 0 } ?: bestRating?.ratingsCount,
+      ratingsSource = primary.ratingsSource ?: bestRating?.ratingsSource,
+      citationsOrReadsCount = primary.citationsOrReadsCount?.takeIf { it > 0 } ?: bestCitations?.citationsOrReadsCount,
+      citationsSource = primary.citationsSource ?: bestCitations?.citationsSource,
+      starsCount = primary.starsCount?.takeIf { it > 0 } ?: bestStars?.starsCount,
+      starsSource = primary.starsSource ?: bestStars?.starsSource,
+      readingLogAddsCount = primary.readingLogAddsCount?.takeIf { it > 0 } ?: bestReadingLog?.readingLogAddsCount,
+      readingLogSource = primary.readingLogSource ?: bestReadingLog?.readingLogSource,
+      wantToReadAddsCount = primary.wantToReadAddsCount?.takeIf { it > 0 } ?: bestWantToRead?.wantToReadAddsCount,
+      wantToReadSource = primary.wantToReadSource ?: bestWantToRead?.wantToReadSource,
+      editionsCount = primary.editionsCount?.takeIf { it > 0 } ?: bestEditions?.editionsCount,
+      editionsSource = primary.editionsSource ?: bestEditions?.editionsSource,
+      additionalSources = otherSources,
+    )
   }
 
   private fun normalizedDedupKey(item: BookItem): String {
     val isbn = item.isbn13?.filter { it.isDigit() }?.takeIf { it.length >= 10 }
       ?: item.isbn10?.filter { it.isDigit() || it == 'X' || it == 'x' }?.takeIf { it.length >= 10 }
     if (isbn != null) return "isbn:$isbn"
-    val normTitle = SearchTextNormalizer.normalize(item.title).replace(" ", "").take(60)
-    val normAuthor = SearchTextNormalizer.normalize(item.primaryAuthor).replace(" ", "").take(40)
+    val normTitle = BookItem.normalizeForDedup(SearchTextNormalizer.normalize(item.title))
+    val normAuthor = BookItem.normalizeForDedup(SearchTextNormalizer.normalize(item.primaryAuthor)).take(40)
     return "ta:$normTitle|$normAuthor"
   }
 
@@ -705,18 +911,18 @@ class BookSearchRepository(
       return partitioned
     }
 
-    fun sortSubset(subset: List<BookItem>): List<BookItem> =
-      when (query.sortOption) {
-        SortOption.RELEVANCE -> subset
-        SortOption.POPULARITY -> subset.sortedByDescending { it.downloadCount ?: 0 }
-        SortOption.TITLE_ASC -> subset.sortedBy { SearchTextNormalizer.normalize(it.title) }
-        SortOption.AUTHOR_ASC -> subset.sortedBy { SearchTextNormalizer.normalize(it.primaryAuthor) }
-        SortOption.DATE_DESC -> subset.sortedByDescending { it.publishedYearInt ?: 0 }
-        SortOption.DATE_ASC -> subset.sortedBy { it.publishedYearInt ?: Int.MAX_VALUE }
-      }
-
-    val sortedExact = sortSubset(partitioned.exactMatches)
-    val sortedBroader = sortSubset(partitioned.broaderResults)
+    val sortedExact =
+      SearchRanker.sortSubsetByOption(
+        subset = partitioned.exactMatches,
+        sortOption = query.sortOption,
+        evaluations = partitioned.evaluations,
+      )
+    val sortedBroader =
+      SearchRanker.sortSubsetByOption(
+        subset = partitioned.broaderResults,
+        sortOption = query.sortOption,
+        evaluations = partitioned.evaluations,
+      )
     return partitioned.copy(
       exactMatches = sortedExact,
       broaderResults = sortedBroader,
@@ -745,46 +951,59 @@ class BookSearchRepository(
     searchAllLibraries: Boolean = false,
   ): String {
     val raw =
-      listOf(
-        SearchTextNormalizer.normalize(query.query),
-        query.field.name,
-        query.language.code,
-        query.formatFilter.name,
-        query.availabilityFilter.name,
-        query.yearFilter.name,
-        query.providerIds.sorted().joinToString(","),
-        query.priceFilter.name,
-        query.sortOption.name,
-        query.page.toString(),
-        query.tierScope?.name ?: "ALL",
-        SearchTextNormalizer.normalize(query.categoryFilter),
-        SearchTextNormalizer.normalize(query.authorFilter),
-        query.libraryCategoryId ?: "",
-        query.accessTypeFilter?.name ?: "ALL",
-        searchAllLibraries.toString(),
-        query.bypassCorrection.toString(),
-      ).joinToString("|")
-    val digest = MessageDigest.getInstance("SHA-256").digest(raw.toByteArray())
-    return digest.joinToString("") { "%02x".format(it) }
+      buildString(128) {
+        append(SearchTextNormalizer.normalize(query.query)).append('|')
+        append(query.field.name).append('|')
+        append(query.language.code).append('|')
+        append(query.formatFilter.name).append('|')
+        append(query.availabilityFilter.name).append('|')
+        append(query.yearFilter.name).append('|')
+        if (query.providerIds.isNotEmpty()) {
+          append(query.providerIds.sorted().joinToString(","))
+        }
+        append('|').append(query.priceFilter.name).append('|')
+        append(query.sortOption.name).append('|')
+        append(query.page).append('|')
+        append(query.tierScope?.name ?: "ALL").append('|')
+        append(SearchTextNormalizer.normalize(query.categoryFilter)).append('|')
+        append(SearchTextNormalizer.normalize(query.authorFilter)).append('|')
+        append(query.libraryCategoryId ?: "").append('|')
+        append(query.accessTypeFilter?.name ?: "ALL").append('|')
+        append(searchAllLibraries).append('|')
+        append(query.bypassCorrection)
+      }
+    val md = threadLocalSha256.get() ?: MessageDigest.getInstance("SHA-256").also { threadLocalSha256.set(it) }
+    md.reset()
+    val digest = md.digest(raw.toByteArray())
+    val hex = CharArray(digest.size * 2)
+    for (i in digest.indices) {
+      val v = digest[i].toInt() and 0xFF
+      hex[i * 2] = HEX_DIGITS[v ushr 4]
+      hex[i * 2 + 1] = HEX_DIGITS[v and 0x0F]
+    }
+    return String(hex)
   }
 
   private suspend fun readAnyCache(key: String): MemoryCacheEntry? {
     memoryCache.get(key)?.let { return it }
     val entry = libraryDao.getSearchCache(key) ?: return null
-    val payload = runCatching { cacheAdapter.fromJson(entry.payloadJson) }.getOrNull() ?: return null
+    val rawPayload = runCatching { cacheAdapter.fromJson(entry.payloadJson) }.getOrNull() ?: return null
+    val stabilizedBooks = BookIdentityHelper.stabilizeBookList(rawPayload.books, mergeSameItems = true)
+    val payload =
+      if (stabilizedBooks.size == rawPayload.books.size && stabilizedBooks === rawPayload.books) rawPayload
+      else rawPayload.copy(books = stabilizedBooks)
     val mem = MemoryCacheEntry(payload, entry.cachedAt, entry.expiresAt)
     memoryCache.put(key, mem)
     return mem
   }
 
-  private suspend fun writeCache(
+  private suspend fun writeSearchCacheToDb(
     cacheKey: String,
     payload: CachedSearchPayload,
     now: Long,
     ttlMs: Long,
   ) {
     val expiresAt = now + ttlMs
-    memoryCache.put(cacheKey, MemoryCacheEntry(payload, now, expiresAt))
     runCatching {
       val json = cacheAdapter.toJson(payload)
       libraryDao.upsertSearchCache(
@@ -806,10 +1025,15 @@ class BookSearchRepository(
   }
 
   private suspend fun indexCachedBooks(books: List<BookItem>) {
+    val topBooks = books.take(40)
+    if (topBooks.isNotEmpty()) {
+      suggestionPoolCache = (topBooks + suggestionPoolCache).distinctBy { it.id }.take(60)
+      suggestionPoolCachedAtMs = System.currentTimeMillis()
+    }
     runCatching {
       val now = System.currentTimeMillis()
       val entities =
-        books.take(40).mapNotNull { book ->
+        topBooks.mapNotNull { book ->
           val json = runCatching { bookAdapter.toJson(book) }.getOrNull() ?: return@mapNotNull null
           CachedBookEntity(
             bookId = book.id,
@@ -836,9 +1060,33 @@ class BookSearchRepository(
   companion object {
     private const val EXACT_SUFFICIENCY_THRESHOLD = 5
     private const val MAX_BROADER_RESULTS = 6
+    private val HEX_DIGITS = "0123456789abcdef".toCharArray()
+    private val threadLocalSha256: ThreadLocal<MessageDigest> =
+      object : ThreadLocal<MessageDigest>() {
+        override fun initialValue(): MessageDigest = MessageDigest.getInstance("SHA-256")
+      }
+
+    fun lazy(
+      providersSupplier: () -> List<BookProvider>,
+      libraryDao: LibraryDao,
+      moshi: Moshi,
+      disabledProviderIdsProvider: suspend () -> Set<String> = { emptySet() },
+    ): BookSearchRepository =
+      BookSearchRepository(providersSupplier, libraryDao, moshi, disabledProviderIdsProvider)
 
     val curatedSuggestions =
       listOf(
+        "Algebra 1",
+        "Algèbre 1",
+        "الجبر 1",
+        "Analyse 1",
+        "Analysis 1",
+        "التحليل 1",
+        "ASD1",
+        "Algorithmique et structures de données",
+        "Linear Algebra",
+        "Algèbre linéaire",
+        "Calculus 1",
         "ألف ليلة وليلة",
         "مقدمة ابن خلدون",
         "طوق الحمامة",
@@ -855,10 +1103,12 @@ class BookSearchRepository(
 
     val curatedTrendingQueries =
       listOf(
+        "Algebra 1",
+        "Analyse 1",
+        "ASD1",
         "Machine Learning",
         "ابن خلدون",
         "Clean Architecture",
-        "Stoic Philosophy",
         "Python Programming",
         "الأدب العربي",
       )
